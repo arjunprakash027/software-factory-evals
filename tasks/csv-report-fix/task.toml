@@ -1,0 +1,31 @@
+schema_version = "1.4"
+
+[task]
+name = "software-factory/csv-report-fix"
+version = "0.1.0"
+description = "Fix CSV report CLI quoting, filter/dedupe ordering, empty input, and strict malformed-row handling"
+authors = []
+keywords = ["cli", "csv", "python", "software-factory"]
+
+[metadata]
+difficulty = "easy"
+category = "programming"
+tags = ["cli", "python", "software-factory"]
+
+[verifier]
+timeout_sec = 120.0
+
+[agent]
+timeout_sec = 300.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 4096
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

@@ -1,0 +1,3 @@
+Release Checklist
+- Confirm staging export sample looks clean.
+- Tag release after reviewer approval.
