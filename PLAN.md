@@ -30,6 +30,25 @@ Build one small, deterministic Harbor eval (`tasks/csv-report-fix`) with native 
 - `agy_skill_wire`: `jobs/smoke-agy-forge` succeeds with auth, expected model, and skill discovery evidence in agent logs.
 - `ab_run`: `results/ab-summary.md` reports verified pass rates, duration, token metrics (if emitted), skill activation, and failing test IDs for all 6 trials.
 
+## Track 0 Slice (Traced `agy` Adapter)
+- **Goal**: Capture ATIF tool trajectories, stream-json token counts, `pass^k`, and verified `forge/SKILL.md` reads via repo-local `agents/agy_traced.py` without modifying global Harbor site-packages.
+- **Check IDs**:
+  1. `track0_make_check`: `make check` passes under both system Python and Harbor's Python 3.13 venv.
+  2. `track0_import`: Harbor's `import_class("agents.agy_traced:TracedAntigravityCli")` succeeds with `PYTHONPATH=.`.
+  3. `track0_live_trace`: `k=1` raw + forge smoke on `csv-report-fix` (`google/gemini-helium-medium`) produces valid `trajectory.json`, non-zero tokens, and `results/track0-trace-summary.md`.
+- **Rollback boundary**: confined to `agents/`, `scripts/run_ab.py`, `tests/test_summarizer.py`, `Makefile`, `PLAN.md`, `BENCHMARK_PLAN.md`, and `results/track0-trace-summary.md`.
+
+## Track 2 & Track 3 Slices (`anthropic-perf-takehome` + Terminal-Bench 2.0 Sci)
+- **Goal**: Add a continuous Frontier optimization benchmark (`tasks/anthropic-perf-takehome`, pinned commit `5452f74bd977807ac2e74f3d29432b9df6f25197`, 15 min/trial) with tamper-proof frozen verification (+ `skylos` audit log), pre-flight 2 external `terminal-bench@2.0` scientific tasks (`largest-eigenval`, `raman-fitting`), extend `scripts/run_ab.py` for multi-task continuous scoring, and run traced `k=1` A/B smoke tests (`google/gemini-helium-medium`).
+- **Check IDs**:
+  1. `make_check`: `make check` passes under system Python and Harbor's Python 3.13 venv.
+  2. `perf_nop`: `anthropic-perf-takehome` `nop` control passes correctness at `147734` cycles, `tamper_free=1`, `reward=0.0`.
+  3. `perf_oracle`: `anthropic-perf-takehome` `oracle` control passes correctness at `< 25000` cycles, `tamper_free=1`, `reward > 0.35`.
+  4. `tb2_oracle`: `terminal-bench@2.0` `oracle` passes `largest-eigenval` (`1.0`) and `raman-fitting` (`1.0`) on ARM64 Docker.
+  5. `tb2_ab_traced`: Traced `k=1` raw vs forge A/B on `largest-eigenval` and `raman-fitting` completes and writes `results/tb2-ab-summary.md`.
+  6. `perf_ab_traced`: Traced `k=1` raw vs forge A/B on `anthropic-perf-takehome` completes and writes `results/perf-ab-summary.md`.
+- **Rollback boundary**: confined to `tasks/anthropic-perf-takehome/`, `scripts/run_ab.py`, `tests/test_summarizer.py`, `Makefile`, `PLAN.md`, `BENCHMARK_PLAN.md`, and `results/`.
+
 ## Rollback Boundary & Stop Conditions
 - All writes stay under `/Users/arjunprakashrao/Drive/projects/evals/software-factory` (plus private Forge state under the conversation scratch directory).
 - Stop and re-plan if:

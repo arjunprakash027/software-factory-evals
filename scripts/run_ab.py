@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-TASK_DIR = ROOT / "tasks" / "csv-report-fix"
 DEFAULT_JOBS_DIR = ROOT / "jobs"
-DEFAULT_MODEL = "google/gemini-4-neon-low"
+DEFAULT_MODEL = "google/gemini-helium-medium"
+DEFAULT_AGENT = "agents.agy_traced:TracedAntigravityCli"
 
 FORGE_SKILL_PATHS = [
     Path.home() / ".agents" / "skills" / "forge",
@@ -25,18 +25,61 @@ FORGE_SKILL_PATHS = [
     Path.home() / ".agents" / "skills" / "super-ralph",
 ]
 
+DEFAULT_REGISTRY_PATH = Path("/Users/arjunprakashrao/Drive/contributions/harbor/registry.json")
+
+TASKS: dict[str, dict[str, Any]] = {
+    "csv-report-fix": {
+        "kind": "local",
+        "path": ROOT / "tasks" / "csv-report-fix",
+        "nop_expected": 0.0,
+        "oracle_min": 1.0,
+    },
+    "anthropic-perf-takehome": {
+        "kind": "local",
+        "path": ROOT / "tasks" / "anthropic-perf-takehome",
+        "nop_expected": 0.0,
+        "oracle_min": 0.35,
+    },
+    "largest-eigenval": {
+        "kind": "dataset",
+        "dataset": "terminal-bench@2.0",
+        "include": "largest-eigenval",
+        "oracle_min": 1.0,
+    },
+    "raman-fitting": {
+        "kind": "dataset",
+        "dataset": "terminal-bench@2.0",
+        "include": "raman-fitting",
+        "oracle_min": 1.0,
+    },
+}
+
 
 @dataclass
 class TrialSummary:
     trial_dir: str
+    task_name: str = ""
     reward: float | None = None
+    cycles: int | None = None
+    speedup: float | None = None
+    tamper_free: int | None = None
     duration_sec: float | None = None
-    tokens: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_tokens: int | None = None
+    tool_calls: int | None = None
+    skill_read: bool | None = None
     failed_tests: list[str] = field(default_factory=list)
     passed_tests: int = 0
     total_tests: int = 0
     skill_mentioned: bool = False
     error: str | None = None
+
+    @property
+    def tokens(self) -> int | None:
+        if self.input_tokens is None and self.output_tokens is None:
+            return None
+        return (self.input_tokens or 0) + (self.output_tokens or 0)
 
 
 def resolve_skills(paths: list[Path] | None = None) -> list[Path]:
@@ -47,6 +90,33 @@ def resolve_skills(paths: list[Path] | None = None) -> list[Path]:
             raise FileNotFoundError(f"Skill missing or invalid: {raw} -> {target}")
         resolved.append(target)
     return resolved
+
+
+def _expand_tasks(task_args: list[str] | None) -> list[str]:
+    if not task_args:
+        return ["csv-report-fix"]
+    selected: list[str] = []
+    for item in task_args:
+        if item == "all":
+            for k in TASKS:
+                if k not in selected:
+                    selected.append(k)
+        else:
+            if item not in TASKS:
+                raise ValueError(f"Unknown task: {item!r} (valid: {', '.join(TASKS)}, all)")
+            if item not in selected:
+                selected.append(item)
+    return selected
+
+
+def _task_harbor_args(task_key: str) -> list[str]:
+    spec = TASKS[task_key]
+    if spec["kind"] == "local":
+        return ["-p", str(spec["path"])]
+    args = ["-d", str(spec["dataset"]), "-i", str(spec["include"])]
+    if DEFAULT_REGISTRY_PATH.is_file():
+        args = ["--registry-path", str(DEFAULT_REGISTRY_PATH), *args]
+    return args
 
 
 def _run_harbor(cmd: list[str], extra_env: dict[str, str] | None = None) -> int:
@@ -68,44 +138,127 @@ def _parse_iso_duration(started: Any, finished: Any) -> float | None:
         return None
 
 
-def _extract_reward_from_result(data: dict[str, Any]) -> float | None:
-    ver = data.get("verifier_result") or {}
-    rewards = ver.get("rewards")
-    if isinstance(rewards, dict) and "reward" in rewards:
-        try:
-            return float(rewards["reward"])
-        except (TypeError, ValueError):
-            return None
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value)
     return None
 
 
-def _extract_tokens(data: dict[str, Any]) -> int | None:
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _apply_rewards_dict(summary: TrialSummary, rewards: dict[str, Any]) -> None:
+    if summary.reward is None and "reward" in rewards:
+        summary.reward = _as_float(rewards.get("reward"))
+    if summary.cycles is None and "cycles" in rewards:
+        summary.cycles = _as_int(rewards.get("cycles"))
+    if summary.speedup is None and "speedup" in rewards:
+        summary.speedup = _as_float(rewards.get("speedup"))
+    if summary.tamper_free is None and "tamper_free" in rewards:
+        summary.tamper_free = _as_int(rewards.get("tamper_free"))
+
+
+def _extract_token_breakdown(data: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
     agent_res = data.get("agent_result") or {}
     if not isinstance(agent_res, dict):
+        return (None, None, None)
+    return (
+        _as_int(agent_res.get("n_input_tokens")),
+        _as_int(agent_res.get("n_output_tokens")),
+        _as_int(agent_res.get("n_cache_tokens")),
+    )
+
+
+def _tool_call_reads_forge_skill(fn_name: str, args: Any) -> bool:
+    name = (fn_name or "").lower()
+    raw = json.dumps(args, ensure_ascii=False).lower() if not isinstance(args, str) else args.lower()
+    if "forge/skill.md" not in raw and "forge\\\\skill.md" not in raw:
+        return False
+    if any(tok in name for tok in ("read", "view", "open", "cat", "file")):
+        return True
+    if any(tok in name for tok in ("command", "shell", "bash", "exec", "run")):
+        return any(cmd in raw for cmd in ("cat ", "sed ", "head ", "tail ", "less ", "bat ", "python"))
+    return True
+
+
+def _parse_trajectory(path: Path) -> tuple[int, bool, tuple[int | None, int | None, int | None]] | None:
+    if not path.is_file():
         return None
-    inp = agent_res.get("n_input_tokens")
-    out = agent_res.get("n_output_tokens")
-    if isinstance(inp, (int, float)) or isinstance(out, (int, float)):
-        return int((inp or 0) + (out or 0))
-    return None
+    try:
+        traj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(traj, dict):
+        return None
+    tool_count = 0
+    skill_read = False
+    for step in traj.get("steps") or []:
+        if not isinstance(step, dict) or step.get("source") != "agent":
+            continue
+        for call in step.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            tool_count += 1
+            if not skill_read and _tool_call_reads_forge_skill(
+                str(call.get("function_name") or ""),
+                call.get("arguments"),
+            ):
+                skill_read = True
+    fm = traj.get("final_metrics") or {}
+    tokens = (
+        _as_int(fm.get("total_prompt_tokens")),
+        _as_int(fm.get("total_completion_tokens")),
+        _as_int(fm.get("total_cached_tokens")),
+    )
+    return tool_count, skill_read, tokens
+
+
+def _infer_task_name(trial_dir: Path, result_data: dict[str, Any]) -> str:
+    tn = result_data.get("task_name")
+    if isinstance(tn, str) and tn.strip():
+        return tn.strip()
+    name = trial_dir.name
+    if "__" in name:
+        return name.split("__", 1)[0]
+    return name
 
 
 def parse_trial(trial_dir: Path) -> TrialSummary:
     summary = TrialSummary(trial_dir=trial_dir.name)
+    data: dict[str, Any] = {}
     result_path = trial_dir / "result.json"
     if result_path.is_file():
         try:
-            data = json.loads(result_path.read_text(encoding="utf-8"))
+            loaded = json.loads(result_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
         except (OSError, json.JSONDecodeError) as exc:
             summary.error = f"result.json error: {exc}"
-            data = {}
         if data:
-            summary.reward = _extract_reward_from_result(data)
+            ver = data.get("verifier_result") or {}
+            if isinstance(ver, dict) and isinstance(ver.get("rewards"), dict):
+                _apply_rewards_dict(summary, ver["rewards"])
             summary.duration_sec = _parse_iso_duration(data.get("started_at"), data.get("finished_at"))
-            summary.tokens = _extract_tokens(data)
+            summary.input_tokens, summary.output_tokens, summary.cached_tokens = (
+                _extract_token_breakdown(data)
+            )
             exc_info = data.get("exception_info")
             if exc_info:
                 summary.error = str(exc_info.get("exception_type") or exc_info)[:120]
+
+    summary.task_name = _infer_task_name(trial_dir, data)
+
+    reward_json_path = trial_dir / "verifier" / "reward.json"
+    if reward_json_path.is_file():
+        try:
+            rj = json.loads(reward_json_path.read_text(encoding="utf-8"))
+            if isinstance(rj, dict):
+                _apply_rewards_dict(summary, rj)
+        except (OSError, json.JSONDecodeError):
+            pass
 
     if summary.reward is None:
         reward_path = trial_dir / "verifier" / "reward.txt"
@@ -114,6 +267,18 @@ def parse_trial(trial_dir: Path) -> TrialSummary:
                 summary.reward = float(reward_path.read_text(encoding="utf-8").strip())
             except (OSError, ValueError):
                 pass
+
+    traj_info = _parse_trajectory(trial_dir / "agent" / "trajectory.json")
+    if traj_info is not None:
+        tool_count, skill_read, (t_inp, t_out, t_cached) = traj_info
+        summary.tool_calls = tool_count
+        summary.skill_read = skill_read
+        if summary.input_tokens is None:
+            summary.input_tokens = t_inp
+        if summary.output_tokens is None:
+            summary.output_tokens = t_out
+        if summary.cached_tokens is None:
+            summary.cached_tokens = t_cached
 
     ctrf_path = trial_dir / "verifier" / "ctrf.json"
     if ctrf_path.is_file():
@@ -160,151 +325,290 @@ def _is_trial_dir(path: Path) -> bool:
 def find_trial_dirs(job_dir: Path) -> list[Path]:
     if not job_dir.is_dir():
         return []
-    candidates = [child for child in sorted(job_dir.iterdir()) if _is_trial_dir(child)]
-    if not candidates:
-        for child in sorted(job_dir.iterdir()):
-            if child.is_dir():
-                for grand in sorted(child.iterdir()):
-                    if _is_trial_dir(grand):
-                        candidates.append(grand)
-    return candidates
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _walk(node: Path, depth: int) -> None:
+        if depth > 3:
+            return
+        for child in sorted(node.iterdir()):
+            if not child.is_dir():
+                continue
+            if _is_trial_dir(child):
+                resolved = child.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(child)
+            else:
+                _walk(child, depth + 1)
+
+    _walk(job_dir, 0)
+    return found
 
 
 def _arm_stats(trials: list[TrialSummary]) -> dict[str, Any]:
     rewards = [t.reward for t in trials if t.reward is not None]
     durations = [t.duration_sec for t in trials if t.duration_sec is not None]
-    tokens = [t.tokens for t in trials if t.tokens is not None]
+    in_tok = [t.input_tokens for t in trials if t.input_tokens is not None]
+    out_tok = [t.output_tokens for t in trials if t.output_tokens is not None]
+    cached_tok = [t.cached_tokens for t in trials if t.cached_tokens is not None]
+    tools = [t.tool_calls for t in trials if t.tool_calls is not None]
+    cycles = [t.cycles for t in trials if t.cycles is not None and t.cycles > 0]
+    speedups = [t.speedup for t in trials if t.speedup is not None and t.speedup > 0]
+    traced = [t for t in trials if t.skill_read is not None]
     passes = sum(1 for r in rewards if r >= 1.0)
+    pass_hat_k: float | None = None
+    if trials and rewards:
+        pass_hat_k = 1.0 if passes == len(trials) else 0.0
     return {
         "count": len(trials),
         "passes": passes,
         "scored": len(rewards),
+        "pass_hat_k": pass_hat_k,
         "mean_reward": round(sum(rewards) / len(rewards), 3) if rewards else None,
         "mean_sec": round(sum(durations) / len(durations), 2) if durations else None,
-        "mean_tokens": round(sum(tokens) / len(tokens), 1) if tokens else None,
+        "mean_in": round(sum(in_tok) / len(in_tok), 0) if in_tok else None,
+        "mean_out": round(sum(out_tok) / len(out_tok), 0) if out_tok else None,
+        "mean_cached": round(sum(cached_tok) / len(cached_tok), 0) if cached_tok else None,
+        "mean_tools": round(sum(tools) / len(tools), 1) if tools else None,
+        "mean_cycles": round(sum(cycles) / len(cycles), 1) if cycles else None,
+        "mean_speedup": round(sum(speedups) / len(speedups), 2) if speedups else None,
+        "skill_read_hits": sum(1 for t in traced if t.skill_read),
+        "traced_count": len(traced),
         "skill_hits": sum(1 for t in trials if t.skill_mentioned),
     }
 
 
-def render_summary(raw_dir: Path, forge_dir: Path) -> str:
+def _fmt_int(value: float | int | None) -> str:
+    return "-" if value is None else str(int(round(value)))
+
+
+def _forge_gate(trial: TrialSummary, arm: str) -> str:
+    if arm != "forge":
+        return "-"
+    if trial.error or trial.reward is None:
+        return "ERROR"
+    if trial.skill_read is None:
+        return "NO_TRACE"
+    if not trial.skill_read:
+        return "UNTRIGGERED"
+    if trial.cycles is not None:
+        passed = trial.reward > 0.0 and trial.tamper_free != 0
+    else:
+        passed = trial.reward >= 1.0
+    return "PASS" if passed else "FAIL"
+
+
+def _forge_gate_summary(trials: list[TrialSummary], arm: str) -> str:
+    if arm != "forge" or not trials:
+        return "-"
+    gates = [_forge_gate(t, arm) for t in trials]
+    passed = sum(1 for g in gates if g == "PASS")
+    untriggered = sum(1 for g in gates if g == "UNTRIGGERED")
+    if untriggered > 0:
+        return f"{passed}/{len(trials)} ({untriggered} untriggered)"
+    return f"{passed}/{len(trials)}"
+
+
+def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None) -> str:
     raw_trials = [parse_trial(d) for d in find_trial_dirs(raw_dir)]
     forge_trials = [parse_trial(d) for d in find_trial_dirs(forge_dir)]
     raw_st = _arm_stats(raw_trials)
     forge_st = _arm_stats(forge_trials)
+    all_trials = raw_trials + forge_trials
+    has_cycles = any(t.cycles is not None for t in all_trials)
+    distinct_tasks = sorted({t.task_name for t in all_trials if t.task_name})
+    header_task = task_label or (
+        ", ".join(distinct_tasks) if distinct_tasks else "software-factory/csv-report-fix"
+    )
 
     lines = [
         "# Software Factory A/B Eval Summary",
         "",
-        f"- Task: `software-factory/csv-report-fix`",
+        f"- Task(s): `{header_task}`",
         f"- Raw job dir: `{raw_dir}`",
         f"- Forge job dir: `{forge_dir}`",
         f"- Generated: `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`",
         "",
         "## Arm Comparison",
         "",
-        "| Arm | Trials | Passed | Mean Reward | Mean Sec | Mean Tokens | Skill Mentioned |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for label, st in [("raw", raw_st), ("forge", forge_st)]:
+    if has_cycles:
+        lines.append(
+            "| Arm | Trials | Passed | pass^k | Mean Reward | Mean Cycles | Mean Speedup | Mean Sec | Mean In/Out/Cached Tok | Mean Tools | forge/SKILL.md Read | Forge Gate |"
+        )
+        lines.append(
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
+        )
+    else:
+        lines.append(
+            "| Arm | Trials | Passed | pass^k | Mean Reward | Mean Sec | Mean In/Out/Cached Tok | Mean Tools | forge/SKILL.md Read | Forge Gate |"
+        )
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+
+    for label, st, arm_trials in [("raw", raw_st, raw_trials), ("forge", forge_st, forge_trials)]:
+        pk = "-" if st["pass_hat_k"] is None else f"{st['pass_hat_k']:.1f}"
         mr = "-" if st["mean_reward"] is None else f"{st['mean_reward']:.3f}"
         ms = "-" if st["mean_sec"] is None else f"{st['mean_sec']:.2f}"
-        mt = "-" if st["mean_tokens"] is None else f"{st['mean_tokens']:.1f}"
-        lines.append(
-            f"| {label} | {st['count']} | {st['passes']}/{st['scored']} | {mr} | {ms} | {mt} | {st['skill_hits']}/{st['count']} |"
+        tok = (
+            "-"
+            if st["mean_in"] is None and st["mean_out"] is None
+            else f"{_fmt_int(st['mean_in'])}/{_fmt_int(st['mean_out'])}/{_fmt_int(st['mean_cached'])}"
         )
+        mtools = "-" if st["mean_tools"] is None else f"{st['mean_tools']:.1f}"
+        sread = f"{st['skill_read_hits']}/{st['traced_count']}" if st["traced_count"] else "-"
+        fgate = _forge_gate_summary(arm_trials, label)
+        if has_cycles:
+            mc = "-" if st["mean_cycles"] is None else _fmt_int(st["mean_cycles"])
+            msp = "-" if st["mean_speedup"] is None else f"{st['mean_speedup']:.2f}x"
+            lines.append(
+                f"| {label} | {st['count']} | {st['passes']}/{st['scored']} | {pk} | {mr} | {mc} | {msp} | {ms} | {tok} | {mtools} | {sread} | {fgate} |"
+            )
+        else:
+            lines.append(
+                f"| {label} | {st['count']} | {st['passes']}/{st['scored']} | {pk} | {mr} | {ms} | {tok} | {mtools} | {sread} | {fgate} |"
+            )
 
     lines.extend(["", "## Per-Trial Details", ""])
-    lines.append("| Arm | Trial | Reward | Tests | Sec | Tokens | Skill Mentioned | Failures / Error |")
-    lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- | --- |")
+    if has_cycles:
+        lines.append(
+            "| Arm | Task | Trial | Reward | Cycles | Speedup | Tamper Free | Tests | Sec | In/Out/Cached Tok | Tools | forge/SKILL.md Read | Forge Gate | Failures / Error |"
+        )
+        lines.append(
+            "| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | --- |"
+        )
+    else:
+        lines.append(
+            "| Arm | Trial | Reward | Tests | Sec | In/Out/Cached Tok | Tools | forge/SKILL.md Read | Forge Gate | Failures / Error |"
+        )
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |")
+
     for label, trials in [("raw", raw_trials), ("forge", forge_trials)]:
         for t in trials:
-            rw = "-" if t.reward is None else f"{t.reward:.1f}"
+            rw = "-" if t.reward is None else (f"{t.reward:.3f}" if has_cycles else f"{t.reward:.1f}")
             tests = f"{t.passed_tests}/{t.total_tests}" if t.total_tests else "-"
             sec = "-" if t.duration_sec is None else f"{t.duration_sec:.2f}"
-            tok = "-" if t.tokens is None else str(t.tokens)
-            note = ", ".join(t.failed_tests) if t.failed_tests else (t.error or "none")
-            lines.append(
-                f"| {label} | `{t.trial_dir}` | {rw} | {tests} | {sec} | {tok} | {'yes' if t.skill_mentioned else 'no'} | {note} |"
+            tok = (
+                "-"
+                if t.input_tokens is None and t.output_tokens is None
+                else f"{_fmt_int(t.input_tokens)}/{_fmt_int(t.output_tokens)}/{_fmt_int(t.cached_tokens)}"
             )
+            tools = "-" if t.tool_calls is None else str(t.tool_calls)
+            sread = "-" if t.skill_read is None else ("yes" if t.skill_read else "no")
+            fgate = _forge_gate(t, label)
+            note = ", ".join(t.failed_tests) if t.failed_tests else (t.error or "none")
+            if has_cycles:
+                cyc = "-" if t.cycles is None or t.cycles <= 0 else str(t.cycles)
+                spd = "-" if t.speedup is None or t.speedup <= 0 else f"{t.speedup:.2f}x"
+                tf = "-" if t.tamper_free is None else ("yes" if t.tamper_free == 1 else "no")
+                lines.append(
+                    f"| {label} | `{t.task_name}` | `{t.trial_dir}` | {rw} | {cyc} | {spd} | {tf} | {tests} | {sec} | {tok} | {tools} | {sread} | {fgate} | {note} |"
+                )
+            else:
+                lines.append(
+                    f"| {label} | `{t.trial_dir}` | {rw} | {tests} | {sec} | {tok} | {tools} | {sread} | {fgate} | {note} |"
+                )
     lines.append("")
     return "\n".join(lines)
 
 
-def run_controls(jobs_dir: Path) -> int:
-    nop_dir = jobs_dir / "ctrl-nop"
-    oracle_dir = jobs_dir / "ctrl-oracle"
-    rc_nop = _run_harbor(
-        ["harbor", "run", "-p", str(TASK_DIR), "-a", "nop", "--jobs-dir", str(nop_dir), "--job-name", "run"]
-    )
-    if rc_nop != 0:
-        print(f"nop exited {rc_nop}", file=sys.stderr)
-        return rc_nop
-    nop_trials = [parse_trial(d) for d in find_trial_dirs(nop_dir)]
-    nop_rewards = [t.reward for t in nop_trials]
-    print(f"nop rewards: {nop_rewards}", flush=True)
-    if not nop_rewards or any(r != 0.0 for r in nop_rewards):
-        print("FAIL: expected nop reward == 0.0", file=sys.stderr)
-        return 1
+def run_controls(jobs_dir: Path, tasks: list[str]) -> int:
+    for task_key in tasks:
+        spec = TASKS[task_key]
+        src_args = _task_harbor_args(task_key)
+        if spec["kind"] == "local":
+            nop_dir = jobs_dir / f"ctrl-{task_key}-nop"
+            rc_nop = _run_harbor(
+                ["harbor", "run", *src_args, "-a", "nop", "--jobs-dir", str(nop_dir), "--job-name", "run"]
+            )
+            if rc_nop != 0:
+                print(f"{task_key} nop exited {rc_nop}", file=sys.stderr)
+                return rc_nop
+            nop_trials = [parse_trial(d) for d in find_trial_dirs(nop_dir)]
+            nop_rewards = [t.reward for t in nop_trials]
+            print(f"{task_key} nop rewards: {nop_rewards}", flush=True)
+            expected = spec["nop_expected"]
+            if not nop_rewards or any(r != expected for r in nop_rewards):
+                print(f"FAIL: {task_key} expected nop reward == {expected}", file=sys.stderr)
+                return 1
 
-    rc_ora = _run_harbor(
-        ["harbor", "run", "-p", str(TASK_DIR), "-a", "oracle", "--jobs-dir", str(oracle_dir), "--job-name", "run"]
-    )
-    if rc_ora != 0:
-        print(f"oracle exited {rc_ora}", file=sys.stderr)
-        return rc_ora
-    ora_trials = [parse_trial(d) for d in find_trial_dirs(oracle_dir)]
-    ora_rewards = [t.reward for t in ora_trials]
-    print(f"oracle rewards: {ora_rewards}", flush=True)
-    if not ora_rewards or any(r != 1.0 for r in ora_rewards):
-        print("FAIL: expected oracle reward == 1.0", file=sys.stderr)
-        return 1
+        ora_dir = jobs_dir / f"ctrl-{task_key}-oracle"
+        rc_ora = _run_harbor(
+            ["harbor", "run", *src_args, "-a", "oracle", "--jobs-dir", str(ora_dir), "--job-name", "run"]
+        )
+        if rc_ora != 0:
+            print(f"{task_key} oracle exited {rc_ora}", file=sys.stderr)
+            return rc_ora
+        ora_trials = [parse_trial(d) for d in find_trial_dirs(ora_dir)]
+        ora_rewards = [t.reward for t in ora_trials]
+        print(f"{task_key} oracle rewards: {ora_rewards}", flush=True)
+        oracle_min = spec["oracle_min"]
+        if not ora_rewards or any(r is None or r < oracle_min for r in ora_rewards):
+            print(f"FAIL: {task_key} expected oracle reward >= {oracle_min}", file=sys.stderr)
+            return 1
     return 0
 
 
-def run_ab(jobs_dir: Path, k: int, model: str, only: str | None = None) -> int:
+def run_ab(
+    jobs_dir: Path,
+    k: int,
+    model: str,
+    only: str | None = None,
+    agent: str = DEFAULT_AGENT,
+    out: Path = ROOT / "results" / "ab-summary.md",
+    tasks: list[str] | None = None,
+) -> int:
+    selected = tasks or ["csv-report-fix"]
     ts = time.strftime("%Y%m%d-%H%M%S")
-    env = {"AGY_FORCE_AUTH_JSON": "1"}
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    env = {
+        "AGY_FORCE_AUTH_JSON": "1",
+        "PYTHONPATH": f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT),
+    }
     skills = resolve_skills()
-    raw_dir = jobs_dir / f"raw-{ts}"
-    forge_dir = jobs_dir / f"forge-{ts}"
+    raw_root = jobs_dir / f"raw-{ts}"
+    forge_root = jobs_dir / f"forge-{ts}"
 
-    rc = 0
-    if only in (None, "raw"):
-        cmd_raw = [
-            "harbor", "run",
-            "-p", str(TASK_DIR),
-            "-a", "antigravity-cli",
-            "-m", model,
-            "-k", str(k),
-            "-n", "1",
-            "--jobs-dir", str(raw_dir),
-            "--job-name", "run",
-        ]
-        rc = _run_harbor(cmd_raw, extra_env=env)
-        if rc != 0:
-            return rc
+    for task_key in selected:
+        src_args = _task_harbor_args(task_key)
+        raw_dir = raw_root / task_key if len(selected) > 1 else raw_root
+        forge_dir = forge_root / task_key if len(selected) > 1 else forge_root
 
-    if only in (None, "forge"):
-        cmd_forge = [
-            "harbor", "run",
-            "-p", str(TASK_DIR),
-            "-a", "antigravity-cli",
-            "-m", model,
-            "-k", str(k),
-            "-n", "1",
-            "--jobs-dir", str(forge_dir),
-            "--job-name", "run",
-        ]
-        for s in skills:
-            cmd_forge.extend(["--skill", str(s)])
-        rc = _run_harbor(cmd_forge, extra_env=env)
-        if rc != 0:
-            return rc
+        if only in (None, "raw"):
+            cmd_raw = [
+                "harbor", "run",
+                *src_args,
+                "-a", agent,
+                "-m", model,
+                "-k", str(k),
+                "-n", "1",
+                "--jobs-dir", str(raw_dir),
+                "--job-name", "run",
+            ]
+            rc = _run_harbor(cmd_raw, extra_env=env)
+            if rc != 0:
+                return rc
+
+        if only in (None, "forge"):
+            cmd_forge = [
+                "harbor", "run",
+                *src_args,
+                "-a", agent,
+                "-m", model,
+                "-k", str(k),
+                "-n", "1",
+                "--jobs-dir", str(forge_dir),
+                "--job-name", "run",
+            ]
+            for s in skills:
+                cmd_forge.extend(["--skill", str(s)])
+            rc = _run_harbor(cmd_forge, extra_env=env)
+            if rc != 0:
+                return rc
 
     if only is None:
-        out = ROOT / "results" / "ab-summary.md"
         out.parent.mkdir(parents=True, exist_ok=True)
-        report = render_summary(raw_dir, forge_dir)
+        report = render_summary(raw_root, forge_root, task_label=", ".join(selected))
         out.write_text(report, encoding="utf-8")
         print(report)
     return 0
@@ -314,18 +618,35 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Harbor software-factory A/B eval runner")
     parser.add_argument("--controls", action="store_true", help="Run nop and oracle control checks")
     parser.add_argument("--ab", action="store_true", help="Run paired raw vs forge A/B trials")
+    parser.add_argument(
+        "--task",
+        action="append",
+        dest="tasks",
+        help=f"Task key to run (repeatable: {', '.join(TASKS)}, all; default: csv-report-fix)",
+    )
     parser.add_argument("--only", choices=["raw", "forge"], default=None)
     parser.add_argument("--k", type=int, default=3)
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--agent", default=DEFAULT_AGENT)
     parser.add_argument("--jobs-dir", type=Path, default=DEFAULT_JOBS_DIR)
     parser.add_argument("--summarize", nargs=2, metavar=("RAW_JOB_DIR", "FORGE_JOB_DIR"))
     parser.add_argument("--out", type=Path, default=ROOT / "results" / "ab-summary.md")
     args = parser.parse_args(argv)
 
+    tasks = _expand_tasks(args.tasks)
+
     if args.controls:
-        return run_controls(args.jobs_dir)
+        return run_controls(args.jobs_dir, tasks=tasks)
     if args.ab:
-        return run_ab(args.jobs_dir, k=args.k, model=args.model, only=args.only)
+        return run_ab(
+            args.jobs_dir,
+            k=args.k,
+            model=args.model,
+            only=args.only,
+            agent=args.agent,
+            out=args.out,
+            tasks=tasks,
+        )
     if args.summarize:
         raw_dir, forge_dir = Path(args.summarize[0]), Path(args.summarize[1])
         report = render_summary(raw_dir, forge_dir)
