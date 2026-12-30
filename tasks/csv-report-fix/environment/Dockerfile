@@ -8,10 +8,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tar \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir \
-    pytest==8.4.1 \
-    pytest-json-ctrf==0.3.5
-
 # Install Linux herdr-core (hc) natively inside the container.
 RUN curl -fsSL https://releases.herdr.dev/core/install.sh | HC_INSTALL_DIR=/usr/local/bin sh \
     && hc --version

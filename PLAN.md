@@ -49,6 +49,19 @@ Build one small, deterministic Harbor eval (`tasks/csv-report-fix`) with native 
   6. `perf_ab_traced`: Traced `k=1` raw vs forge A/B on `anthropic-perf-takehome` completes and writes `results/perf-ab-summary.md`.
 - **Rollback boundary**: confined to `tasks/anthropic-perf-takehome/`, `scripts/run_ab.py`, `tests/test_summarizer.py`, `Makefile`, `PLAN.md`, `BENCHMARK_PLAN.md`, and `results/`.
 
+## Harbor Task Review
+
+- Review both local tasks against Harbor's `create-task` skill. The Terminal-Bench tasks come from an external dataset.
+- Document the task layout, environment, and verifier for each local task. The initial review used shared verifiers to inspect `/app`.
+- Keep the performance task's continuous reward. Its Oracle demonstrates a correct speedup and is subject to the same score as other solutions.
+- Run `make check`, validate each task with the installed Harbor CLI, and run Nop and Oracle controls when Docker is available. Compare with saved control results if Docker access is blocked.
+
+## Verifier Isolation and Oracle Acceptance
+
+- Use Harbor 0.32.0 for lint and control runs. Give each task a separate verifier image and pass candidate files through Harbor artifacts. Keep reference fixtures in the verifier image.
+- Pin Skylos to an exact version. Keep the performance score curve and aim for an Oracle result of 1,500 cycles or fewer.
+- Run `make check` and `uvx --from harbor==0.32.0 harbor lint tasks/csv-report-fix tasks/anthropic-perf-takehome`. Verify Nop gives zero reward on both tasks and Oracle gives full reward on both before pushing.
+
 ## Rollback Boundary & Stop Conditions
 - All writes stay under `/Users/arjunprakashrao/Drive/projects/evals/software-factory` (plus private Forge state under the conversation scratch directory).
 - Stop and re-plan if:

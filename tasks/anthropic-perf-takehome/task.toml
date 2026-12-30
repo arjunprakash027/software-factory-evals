@@ -1,11 +1,12 @@
 schema_version = "1.4"
+artifacts = [{ source = "/app", exclude = [".git/**"] }]
 
 [task]
 name = "software-factory/anthropic-perf-takehome"
 version = "0.1.0"
 description = "Optimize a VLIW SIMD tree-traversal kernel in Anthropic's original performance take-home while keeping frozen simulator and tests untouched"
 authors = []
-keywords = ["optimization", "vliw", "simd", "python", "software-factory"]
+keywords = ["optimization", "vliw", "simd", "python", "custom-verifier", "software-factory"]
 
 [metadata]
 difficulty = "hard"
@@ -14,6 +15,13 @@ tags = ["optimization", "frontier", "python", "software-factory"]
 
 [verifier]
 timeout_sec = 300.0
+environment_mode = "separate"
+
+[verifier.environment]
+network_mode = "no-network"
+cpus = 2
+memory_mb = 4096
+storage_mb = 8192
 
 [agent]
 timeout_sec = 900.0

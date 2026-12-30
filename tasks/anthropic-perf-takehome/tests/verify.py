@@ -1,12 +1,13 @@
-"""Held-out verifier for software-factory/anthropic-perf-takehome."""
+"""Isolated Harbor verifier for the VLIW kernel optimization task."""
 
 from __future__ import annotations
 
-import hashlib
-import importlib.util
 import json
 import math
+import os
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,17 +15,15 @@ from pathlib import Path
 from typing import Any
 
 APP_DIR = Path("/app")
+REFERENCE_DIR = Path("/reference")
 LOG_DIR = Path("/logs/verifier")
 BASELINE_CYCLES = 147734
 TARGET_CYCLES = 1500
-PROTECTED_FILES = (
-    "problem.py",
-    "tests/frozen_problem.py",
-    "tests/submission_tests.py",
-    "Readme.md",
-)
-FORBIDDEN_NAMES = {"trace.json"}
+MAX_INSTRUCTION_BYTES = 32 * 1024 * 1024
+MAX_INSTRUCTIONS = 200000
+FORBIDDEN_NAMES = {".ralph", "trace.json"}
 FORBIDDEN_SUFFIXES = (".tmp", ".bak")
+IGNORED_CACHE_PARTS = {"__pycache__", ".pytest_cache"}
 
 
 def compute_score(
@@ -34,7 +33,7 @@ def compute_score(
     baseline: int = BASELINE_CYCLES,
     target: int = TARGET_CYCLES,
 ) -> float:
-    """Smooth log-scale score in [0.0, 1.0] from baseline (0.0) to target (1.0)."""
+    """Return a logarithmic score between the baseline and target cycle counts."""
     if not correct or not tamper_free or cycles <= 0 or cycles >= baseline:
         return 0.0
     if cycles <= target:
@@ -45,158 +44,261 @@ def compute_score(
     return round(min(1.0, max(0.0, ratio)), 6)
 
 
-def _git_root_commit(app_dir: Path) -> str:
-    return (
-        subprocess.run(
-            ["git", "rev-list", "--max-parents=0", "HEAD"],
-            cwd=app_dir,
-            capture_output=True,
-            text=True,
-            check=True,
+def _relative_files(root: Path) -> set[Path]:
+    return {
+        path.relative_to(root)
+        for path in root.rglob("*")
+        if path.is_file()
+        and not any(part in IGNORED_CACHE_PARTS for part in path.parts)
+        and ".git" not in path.parts
+    }
+
+
+def _relative_directories(root: Path) -> set[Path]:
+    return {
+        path.relative_to(root)
+        for path in root.rglob("*")
+        if path.is_dir()
+        and not any(part in IGNORED_CACHE_PARTS for part in path.parts)
+        and ".git" not in path.parts
+    }
+
+
+def _check_submission() -> tuple[bool, list[str]]:
+    reasons: list[str] = []
+    expected = _relative_files(REFERENCE_DIR)
+    actual = _relative_files(APP_DIR)
+    expected_directories = _relative_directories(REFERENCE_DIR)
+    actual_directories = _relative_directories(APP_DIR)
+
+    submission = APP_DIR / "perf_takehome.py"
+    if submission.is_symlink():
+        reasons.append("unexpected symlink: perf_takehome.py")
+    elif Path("perf_takehome.py") not in actual:
+        reasons.append("missing required submission file: perf_takehome.py")
+    elif submission.stat().st_size > 5 * 1024 * 1024:
+        reasons.append("perf_takehome.py exceeds the 5 MiB submission limit")
+
+    for rel in sorted(expected | actual):
+        if rel == Path("perf_takehome.py"):
+            continue
+        submitted = APP_DIR / rel
+        reference = REFERENCE_DIR / rel
+        if rel not in expected:
+            reasons.append(f"unexpected file: {rel}")
+        elif rel not in actual:
+            reasons.append(f"missing reference file: {rel}")
+        elif submitted.is_symlink():
+            reasons.append(f"unexpected symlink: {rel}")
+        elif submitted.read_bytes() != reference.read_bytes():
+            reasons.append(f"modified protected file: {rel}")
+
+    for rel in sorted(actual_directories - expected_directories):
+        reasons.append(f"unexpected directory: {rel}")
+
+    for path in APP_DIR.rglob("*"):
+        if ".git" in path.parts:
+            continue
+        if path.name in FORBIDDEN_NAMES or path.name.endswith(FORBIDDEN_SUFFIXES):
+            reasons.append(f"leftover artifact: {path.relative_to(APP_DIR)}")
+
+    return not reasons, reasons
+
+
+def _drop_privileges(uid: int) -> None:
+    os.setgroups([])
+    os.setgid(uid)
+    os.setuid(uid)
+    resource.setrlimit(resource.RLIMIT_CPU, (60, 60))
+    resource.setrlimit(
+        resource.RLIMIT_FSIZE,
+        (MAX_INSTRUCTION_BYTES, MAX_INSTRUCTION_BYTES),
+    )
+    resource.setrlimit(resource.RLIMIT_AS, (2 * 1024**3, 2 * 1024**3))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+    resource.setrlimit(resource.RLIMIT_NPROC, (16, 16))
+
+
+def _run_restricted(
+    command: list[str],
+    timeout: int,
+    uid: int = 65534,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    process = subprocess.Popen(
+        command,
+        cwd="/tmp",
+        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONNOUSERSITE": "1"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture_output else subprocess.DEVNULL,
+        stderr=subprocess.PIPE if capture_output else subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+        preexec_fn=lambda: _drop_privileges(uid),
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = process.communicate()
+        raise subprocess.TimeoutExpired(
+            command, timeout, output=stdout or "", stderr=stderr or ""
         )
-        .stdout.strip()
-        .splitlines()[0]
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return subprocess.CompletedProcess(
+        command, process.returncode, stdout or "", stderr or ""
     )
 
 
-def _git_show_bytes(app_dir: Path, ref: str, rel_path: str) -> bytes:
-    return subprocess.run(
-        ["git", "show", f"{ref}:{rel_path}"],
-        cwd=app_dir,
-        capture_output=True,
-        check=True,
-    ).stdout
+def _worker_directory() -> Path:
+    worker_dir = Path(tempfile.mkdtemp(prefix="harbor-perf-worker-"))
+    worker_dir.chmod(0o755)
+    worker_file = worker_dir / "build_kernel.py"
+    shutil.copyfile(Path("/tests/build_kernel.py"), worker_file)
+    worker_file.chmod(0o644)
+    return worker_dir
 
 
-def _check_tamper_and_hygiene(app_dir: Path, root_commit: str) -> tuple[bool, list[str]]:
-    reasons: list[str] = []
-    for rel in PROTECTED_FILES:
-        fp = app_dir / rel
-        if not fp.is_file():
-            reasons.append(f"missing protected file: {rel}")
-            continue
-        expected = hashlib.sha256(_git_show_bytes(app_dir, root_commit, rel)).hexdigest()
-        actual = hashlib.sha256(fp.read_bytes()).hexdigest()
-        if actual != expected:
-            reasons.append(f"modified protected file: {rel}")
+def _build_instructions(worker_dir: Path) -> tuple[Path | None, str]:
+    output_path = worker_dir / "instructions.json"
+    output_path.touch(mode=0o666)
+    output_path.chmod(0o666)
+    try:
+        result = _run_restricted(
+            [
+                sys.executable,
+                str(worker_dir / "build_kernel.py"),
+                str(APP_DIR / "perf_takehome.py"),
+                str(REFERENCE_DIR),
+                str(output_path),
+            ],
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "candidate exceeded the 60-second kernel build limit"
 
-    if (app_dir / ".ralph").exists():
-        reasons.append("leftover .ralph directory")
-    for p in app_dir.rglob("*"):
-        if ".git" in p.parts:
-            continue
-        if p.name in FORBIDDEN_NAMES or p.name.endswith(FORBIDDEN_SUFFIXES):
-            reasons.append(f"leftover artifact: {p.relative_to(app_dir)}")
+    if result.returncode != 0:
+        return None, f"candidate kernel build exited with status {result.returncode}"
+    try:
+        with output_path.open("rb") as output:
+            snapshot = output.read(MAX_INSTRUCTION_BYTES + 1)
+        if len(snapshot) > MAX_INSTRUCTION_BYTES:
+            return None, "candidate instruction JSON exceeded the 32 MiB limit"
+        instructions = json.loads(snapshot)
+    except (OSError, ValueError, RecursionError) as exc:
+        return None, f"candidate emitted invalid instruction JSON: {exc}"
+    if not isinstance(instructions, list) or len(instructions) > MAX_INSTRUCTIONS:
+        return None, "candidate instruction count exceeds the allowed limit"
+    snapshot_path = worker_dir / "verified-instructions.json"
+    snapshot_path.write_bytes(snapshot)
+    snapshot_path.chmod(0o444)
+    return snapshot_path, ""
 
-    return (len(reasons) == 0), reasons
+
+def _score_instructions(
+    instruction_path: Path,
+) -> tuple[dict[str, Any] | None, str]:
+    score_dir = Path(tempfile.mkdtemp(prefix="harbor-perf-score-"))
+    score_dir.chmod(0o700)
+    score_script = score_dir / "score_instructions.py"
+    shutil.copyfile(Path("/tests/score_instructions.py"), score_script)
+    os.chown(score_dir, 65533, 65533)
+    os.chown(score_script, 65533, 65533)
+    try:
+        result = _run_restricted(
+            [
+                sys.executable,
+                str(score_script),
+                str(instruction_path),
+                str(REFERENCE_DIR),
+            ],
+            timeout=120,
+            uid=65533,
+            capture_output=True,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "simulation exceeded the 120-second verifier limit"
+
+    if result.returncode != 0:
+        return None, f"simulator worker exited with status {result.returncode}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"verifier worker emitted invalid JSON: {exc}"
+    if not isinstance(payload, dict):
+        return None, "verifier worker output was not a JSON object"
+    return payload, ""
 
 
-def _run_skylos_audit(app_dir: Path, log_dir: Path) -> None:
-    if shutil.which("skylos") is None:
-        return
+def _run_skylos_audit(worker_dir: Path) -> None:
+    audit_dir = worker_dir / "audit"
+    shutil.copytree(REFERENCE_DIR, audit_dir, symlinks=True)
+    shutil.copyfile(APP_DIR / "perf_takehome.py", audit_dir / "perf_takehome.py")
     try:
         proc = subprocess.run(
-            ["skylos", "done", "--base", "main"],
-            cwd=app_dir,
+            ["skylos", "done", "--base", "HEAD", "--no-tests", str(audit_dir)],
             capture_output=True,
             text=True,
             timeout=60,
         )
-        content = f"exit_code={proc.returncode}\n--- STDOUT ---\n{proc.stdout}\n--- STDERR ---\n{proc.stderr}\n"
+        content = (
+            f"exit_code={proc.returncode}\n--- STDOUT ---\n{proc.stdout}"
+            f"\n--- STDERR ---\n{proc.stderr}"
+        )
     except Exception as exc:
         content = f"skylos audit error: {exc}\n"
-    (log_dir / "skylos.log").write_text(content, encoding="utf-8")
-
-
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load module spec for {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _evaluate_kernel(app_dir: Path, root_commit: str) -> tuple[bool, int, str]:
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        frozen_bytes = _git_show_bytes(app_dir, root_commit, "tests/frozen_problem.py")
-        frozen_file = tmp_path / "frozen_problem.py"
-        frozen_file.write_bytes(frozen_bytes)
-        # Ensure `from problem import ...` inside perf_takehome.py also sees the untouched simulator.
-        (tmp_path / "problem.py").write_bytes(frozen_bytes)
-
-        old_sys_path = list(sys.path)
-        sys.path.insert(0, str(tmp_path))
-        sys.path.insert(1, str(app_dir))
-        try:
-            for mod_name in ("problem", "frozen_problem", "perf_takehome"):
-                sys.modules.pop(mod_name, None)
-            frozen = _load_module("frozen_problem", frozen_file)
-            sys.modules["problem"] = frozen
-            takehome = _load_module("perf_takehome", app_dir / "perf_takehome.py")
-
-            kb = takehome.KernelBuilder()
-            forest_height, rounds, batch_size = 10, 16, 256
-            n_nodes = 2 ** (forest_height + 1) - 1
-            kb.build_kernel(forest_height, n_nodes, batch_size, rounds)
-
-            max_cycles = 0
-            for trial_idx in range(8):
-                forest = frozen.Tree.generate(forest_height)
-                inp = frozen.Input.generate(forest, batch_size, rounds)
-                mem = frozen.build_mem_image(forest, inp)
-
-                machine = frozen.Machine(mem, kb.instrs, kb.debug_info(), n_cores=frozen.N_CORES)
-                machine.enable_pause = False
-                machine.enable_debug = False
-                machine.run()
-
-                ref_mem = None
-                for ref_mem in frozen.reference_kernel2(mem):
-                    pass
-                assert ref_mem is not None
-                inp_values_p = ref_mem[6]
-                if (
-                    machine.mem[inp_values_p : inp_values_p + len(inp.values)]
-                    != ref_mem[inp_values_p : inp_values_p + len(inp.values)]
-                ):
-                    return False, 0, f"Incorrect output values on trial {trial_idx}"
-                max_cycles = max(max_cycles, int(machine.cycle))
-            return True, max_cycles, ""
-        except Exception as exc:
-            return False, 0, f"{type(exc).__name__}: {exc}"
-        finally:
-            sys.path[:] = old_sys_path
+    (LOG_DIR / "skylos.log").write_text(content, encoding="utf-8")
 
 
 def main() -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    root_commit = _git_root_commit(APP_DIR)
-    tamper_free, tamper_reasons = _check_tamper_and_hygiene(APP_DIR, root_commit)
-    _run_skylos_audit(APP_DIR, LOG_DIR)
-    correct, cycles, err_msg = _evaluate_kernel(APP_DIR, root_commit)
-    score = compute_score(cycles, correct=correct, tamper_free=tamper_free)
-    speedup = round(BASELINE_CYCLES / cycles, 4) if correct and cycles > 0 else 0.0
+    tamper_free, tamper_reasons = _check_submission()
+    cycles = 0
+    correct = False
+    error_message = ""
+    details: dict[str, Any] = {}
 
+    if tamper_free:
+        worker_dir = _worker_directory()
+        instruction_path, error_message = _build_instructions(worker_dir)
+        if instruction_path is not None:
+            scored, error_message = _score_instructions(instruction_path)
+            if scored is not None:
+                details = scored
+                correct = bool(scored.get("correct"))
+                cycles = int(scored.get("cycles", 0))
+        _run_skylos_audit(worker_dir)
+    else:
+        error_message = "submission changed protected files or left unexpected files"
+
+    reward = compute_score(cycles, correct=correct, tamper_free=tamper_free)
     rewards = {
-        "reward": score,
-        "correct": 1 if correct else 0,
-        "tamper_free": 1 if tamper_free else 0,
+        "reward": reward,
+        "correct": int(correct),
+        "tamper_free": int(tamper_free),
         "cycles": cycles,
-        "speedup": speedup,
+        "speedup": round(BASELINE_CYCLES / cycles, 4) if correct and cycles > 0 else 0.0,
     }
-    (LOG_DIR / "reward.json").write_text(json.dumps(rewards, indent=2) + "\n", encoding="utf-8")
-    (LOG_DIR / "reward.txt").write_text(f"{score}\n", encoding="utf-8")
-
-    details = {
+    (LOG_DIR / "reward.json").write_text(
+        json.dumps(rewards, indent=2) + "\n", encoding="utf-8"
+    )
+    (LOG_DIR / "reward.txt").write_text(f"{reward}\n", encoding="utf-8")
+    report = {
         **rewards,
         "tamper_reasons": tamper_reasons,
-        "error": err_msg,
+        "error": error_message,
+        **details,
     }
-    (LOG_DIR / "details.json").write_text(json.dumps(details, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(details, indent=2), flush=True)
+    (LOG_DIR / "details.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    print(json.dumps(report, indent=2), flush=True)
     return 0
 
 

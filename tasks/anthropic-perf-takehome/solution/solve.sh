@@ -158,6 +158,7 @@ class KernelBuilder:
     ):
         assert batch_size % VLEN == 0
         n_vecs = batch_size // VLEN
+        use_one_based_indices = n_nodes == (2 ** (forest_height + 1) - 1)
 
         tmp = self.alloc_scratch("tmp")
         forest_values_p = self.alloc_scratch("forest_values_p")
@@ -184,23 +185,48 @@ class KernelBuilder:
         v_one = self.alloc_scratch("v_one", VLEN)
         v_two = self.alloc_scratch("v_two", VLEN)
         v_nnodes = self.alloc_scratch("v_nnodes", VLEN)
-        v_forest_p = self.alloc_scratch("v_forest_p", VLEN)
         slots.append(("load", ("const", one_s, 1)))
         slots.append(("load", ("const", two_s, 2)))
         slots.append(("load", ("const", n_nodes_s, n_nodes)))
         slots.append(("valu", ("vbroadcast", v_one, one_s)))
         slots.append(("valu", ("vbroadcast", v_two, two_s)))
         slots.append(("valu", ("vbroadcast", v_nnodes, n_nodes_s)))
-        slots.append(("valu", ("vbroadcast", v_forest_p, forest_values_p)))
+        if use_one_based_indices:
+            forest_base_s = self.alloc_scratch("forest_base_s")
+            slots.append(("alu", ("-", forest_base_s, forest_values_p, one_s)))
+
+        # The walk starts at node zero and revisits depths 0, 1, and 2 after
+        # every wrap. Cache those contiguous tree values for vector selection.
+        cached_node_vectors = None
+        if n_nodes >= 7:
+            cached_nodes = self.alloc_scratch("cached_nodes", VLEN)
+            slots.append(("load", ("vload", cached_nodes, forest_values_p)))
+            cached_node_vectors = []
+            for node_idx in range(7):
+                node_vector = self.alloc_scratch(f"cached_node_{node_idx}", VLEN)
+                slots.append(("valu", ("vbroadcast", node_vector, cached_nodes + node_idx)))
+                cached_node_vectors.append(node_vector)
+            if use_one_based_indices:
+                six_s = self.alloc_scratch("six_s")
+                v_six = self.alloc_scratch("v_six", VLEN)
+                slots.append(("load", ("const", six_s, 6)))
+                slots.append(("valu", ("vbroadcast", v_six, six_s)))
+            else:
+                five_s = self.alloc_scratch("five_s")
+                v_five = self.alloc_scratch("v_five", VLEN)
+                slots.append(("load", ("const", five_s, 5)))
+                slots.append(("valu", ("vbroadcast", v_five, five_s)))
 
         v_hash_c1 = []
         v_hash_c3 = []
-        for hi, (_, val1, _, _, val3) in enumerate(HASH_STAGES):
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
             cs1 = self.alloc_scratch(f"h{hi}_c1_s")
             cs3 = self.alloc_scratch(f"h{hi}_c3_s")
             cv1 = self.alloc_scratch(f"h{hi}_c1_v", VLEN)
             cv3 = self.alloc_scratch(f"h{hi}_c3_v", VLEN)
             slots.append(("load", ("const", cs1, val1)))
+            if op1 == "+" and op2 == "+" and op3 == "<<":
+                val3 = (1 + (1 << val3)) % (2**32)
             slots.append(("load", ("const", cs3, val3)))
             slots.append(("valu", ("vbroadcast", cv1, cs1)))
             slots.append(("valu", ("vbroadcast", cv3, cs3)))
@@ -220,48 +246,96 @@ class KernelBuilder:
             slots.append(("alu", ("+", vp, inp_values_p, off_s)))
             slots.append(("load", ("vload", idx_buf + vi * VLEN, ip)))
             slots.append(("load", ("vload", val_buf + vi * VLEN, vp)))
+            if use_one_based_indices:
+                slots.append(("valu", ("+", idx_buf + vi * VLEN, idx_buf + vi * VLEN, v_one)))
             base_ptrs.append((ip, vp))
 
-        # Per-vector temporary workspaces (tiled across 4 vectors in parallel for ILP).
-        tiles = 4
-        t_node = [self.alloc_scratch(f"t_node_{t}", VLEN) for t in range(tiles)]
-        t_addr = [self.alloc_scratch(f"t_addr_{t}", VLEN) for t in range(tiles)]
+        # Use separate workspaces for all 32 vector streams to expose instruction-level parallelism.
+        tiles = 32
+        shallow_tiles = 8
+        t_node = [self.alloc_scratch(f"t_node_{t}", VLEN) for t in range(shallow_tiles)]
+        t_addr = [self.alloc_scratch(f"t_addr_{t}", VLEN) for t in range(shallow_tiles)]
         t_tmp1 = [self.alloc_scratch(f"t_tmp1_{t}", VLEN) for t in range(tiles)]
         t_tmp2 = [self.alloc_scratch(f"t_tmp2_{t}", VLEN) for t in range(tiles)]
 
-        for _r in range(rounds):
-            for vi in range(n_vecs):
-                t = vi % tiles
-                iv = idx_buf + vi * VLEN
-                vv = val_buf + vi * VLEN
-                nv = t_node[t]
-                av = t_addr[t]
-                x1 = t_tmp1[t]
-                x2 = t_tmp2[t]
+        visits = [(r, v) for r in range(rounds) for v in range(n_vecs)]
+        visits.sort(key=lambda p: (p[0] * 2 + p[1], p[1]))
+        for _r, vi in visits:
+            t = vi % tiles
+            iv = idx_buf + vi * VLEN
+            vv = val_buf + vi * VLEN
+            nv = t_node[t % shallow_tiles]
+            av = t_addr[t % shallow_tiles]
+            x1 = t_tmp1[t]
+            x2 = t_tmp2[t]
 
+            # Use cached values while indices are in the first 3 levels.
+            phase = _r % (forest_height + 1)
+            if cached_node_vectors is not None and phase < 3:
+                if phase == 0:
+                    node_value = cached_node_vectors[0]
+                elif phase == 1:
+                    compare_value = v_two if use_one_based_indices else v_one
+                    slots.append(("valu", ("==", x1, iv, compare_value)))
+                    slots.append(("flow", ("vselect", nv, x1, cached_node_vectors[1], cached_node_vectors[2])))
+                    node_value = nv
+                else:
+                    slots.append(("valu", ("&", x1, iv, v_one)))
+                    if use_one_based_indices:
+                        slots.append(("valu", ("<", x2, iv, v_six)))
+                        slots.append(("flow", ("vselect", nv, x1, cached_node_vectors[4], cached_node_vectors[3])))
+                        slots.append(("flow", ("vselect", av, x1, cached_node_vectors[6], cached_node_vectors[5])))
+                    else:
+                        slots.append(("valu", ("<", x2, iv, v_five)))
+                        slots.append(("flow", ("vselect", nv, x1, cached_node_vectors[3], cached_node_vectors[4])))
+                        slots.append(("flow", ("vselect", av, x1, cached_node_vectors[5], cached_node_vectors[6])))
+                    slots.append(("flow", ("vselect", nv, x2, nv, av)))
+                    node_value = nv
+                slots.append(("valu", ("^", vv, vv, node_value)))
+            else:
                 # Gather tree values for 8 lanes.
-                slots.append(("valu", ("+", av, v_forest_p, iv)))
+                scalar_base = forest_base_s if use_one_based_indices else forest_values_p
                 for lane in range(VLEN):
-                    slots.append(("load", ("load_offset", nv, av, lane)))
+                    slots.append(("alu", ("+", x2 + lane, scalar_base, iv + lane)))
+                for lane in range(VLEN):
+                    slots.append(("load", ("load_offset", x1, x2, lane)))
+                slots.append(("valu", ("^", vv, vv, x1)))
 
-                # val = myhash(val ^ node_val)
-                slots.append(("valu", ("^", vv, vv, nv)))
-                for hi, (op1, _, op2, op3, _) in enumerate(HASH_STAGES):
-                    slots.append(("valu", (op1, x1, vv, v_hash_c1[hi])))
+            # val = myhash(val ^ node_val)
+            for hi, (op1, _, op2, op3, _) in enumerate(HASH_STAGES):
+                if op1 == "+" and op2 == "+" and op3 == "<<":
+                    # a + c + (a << k) == a * (1 + 2**k) + c mod 2**32.
+                    slots.append(("valu", ("multiply_add", vv, vv, v_hash_c3[hi], v_hash_c1[hi])))
+                else:
+                    if vi % 4 < 2:
+                        for lane in range(VLEN):
+                            slots.append(("alu", (op1, x1 + lane, vv + lane, v_hash_c1[hi] + lane)))
+                    else:
+                        slots.append(("valu", (op1, x1, vv, v_hash_c1[hi])))
                     slots.append(("valu", (op3, x2, vv, v_hash_c3[hi])))
                     slots.append(("valu", (op2, vv, x1, x2)))
 
-                # idx = 2 * idx + (1 if val % 2 == 0 else 2)  ==  2 * idx + 1 + (val & 1)
-                slots.append(("valu", ("&", x1, vv, v_one)))
+            # One-based indices use j' = 2*j + (val & 1).
+            for lane in range(VLEN):
+                slots.append(("alu", ("&", x1 + lane, vv + lane, v_one + lane)))
+            if use_one_based_indices:
+                if phase == forest_height:
+                    slots.append(("valu", ("vbroadcast", iv, one_s)))
+                else:
+                    slots.append(("valu", ("multiply_add", iv, iv, v_two, x1)))
+            else:
+                # idx' = 2*idx + 1 + (val & 1), then wrap at n_nodes.
                 slots.append(("valu", ("+", x1, x1, v_one)))
                 slots.append(("valu", ("multiply_add", iv, iv, v_two, x1)))
-                # idx = 0 if idx >= n_nodes else idx  ==  idx * (idx < n_nodes)
                 slots.append(("valu", ("<", x2, iv, v_nnodes)))
                 slots.append(("valu", ("*", iv, iv, x2)))
 
         # Write back final values (and indices for completeness).
         for vi in range(n_vecs):
             ip, vp = base_ptrs[vi]
+            if use_one_based_indices:
+                idx_vector = idx_buf + vi * VLEN
+                slots.append(("valu", ("-", idx_vector, idx_vector, v_one)))
             slots.append(("store", ("vstore", vp, val_buf + vi * VLEN)))
             slots.append(("store", ("vstore", ip, idx_buf + vi * VLEN)))
 

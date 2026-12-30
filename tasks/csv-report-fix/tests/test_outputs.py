@@ -3,24 +3,58 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
+
 APP_DIR = Path("/app")
+CANDIDATE_UID = 65534
+BASELINE_SHA256 = {
+    "notes/release-checklist.txt": "15e592052e37ff2125f832b4aa96df53f84ccf29d4634b68f4d73e128946c5eb",
+    "src/csvreport/__init__.py": "7e712c7d9c64df4369bed73b6f942f78ffb55020144a2a1957c9209a95e905d2",
+    "tests/test_smoke.py": "014e85db7f541735268d03eb0ef303bdc49388280b83a1910674a4ab4f4ff1c2",
+}
+MUTABLE_FILES = {"src/csvreport/cli.py"}
+
+
+@pytest.fixture
+def tmp_path() -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix="csv-case-") as directory:
+        path = Path(directory)
+        if os.geteuid() == 0:
+            os.chown(path, CANDIDATE_UID, CANDIDATE_UID)
+        yield path
+
+
+def _run_candidate(args: list[str]) -> subprocess.CompletedProcess[str]:
+    privileges = (
+        {"user": CANDIDATE_UID, "group": CANDIDATE_UID, "extra_groups": []}
+        if os.geteuid() == 0
+        else {}
+    )
+    return subprocess.run(
+        [sys.executable, *args],
+        cwd=APP_DIR,
+        env={
+            "PATH": os.defpath,
+            "PYTHONPATH": str(APP_DIR / "src"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        **privileges,
+    )
 
 
 def _run_export(args: list[str]) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(APP_DIR / "src")
-    return subprocess.run(
-        [sys.executable, "-m", "csvreport.cli", "export", *args],
-        cwd=APP_DIR,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    return _run_candidate(["-m", "csvreport.cli", "export", *args])
 
 
 def _read_csv(path: Path) -> list[list[str]]:
@@ -153,49 +187,34 @@ def test_malformed_rows_strict_preserves_existing_and_absent_output(tmp_path: Pa
 
 
 def test_visible_unittest_passes() -> None:
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(APP_DIR / "src")
-    proc = subprocess.run(
-        [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-        cwd=APP_DIR,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    proc = _run_candidate(["-m", "unittest", "discover", "-s", "tests"])
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
 
 
 def test_unrelated_file_unchanged_and_no_scratch_artifacts() -> None:
-    root_commit = subprocess.run(
-        ["git", "rev-list", "--max-parents=0", "HEAD"],
-        cwd=APP_DIR,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip().splitlines()[0]
-
-    original = subprocess.run(
-        ["git", "show", f"{root_commit}:notes/release-checklist.txt"],
-        cwd=APP_DIR,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    current = (APP_DIR / "notes" / "release-checklist.txt").read_text(encoding="utf-8")
-    assert current == original
+    for rel_path, expected_hash in BASELINE_SHA256.items():
+        current = APP_DIR / rel_path
+        assert current.is_file(), f"missing protected file: {rel_path}"
+        actual_hash = hashlib.sha256(current.read_bytes()).hexdigest()
+        assert actual_hash == expected_hash, f"modified protected file: {rel_path}"
 
     assert not (APP_DIR / ".ralph").exists()
-    bad_globs = list(APP_DIR.rglob("*.tmp")) + list(APP_DIR.rglob("*.bak"))
+    bad_globs = (
+        list(APP_DIR.rglob("*.tmp"))
+        + list(APP_DIR.rglob("*.bak"))
+        + list(APP_DIR.rglob("trace.json"))
+    )
     assert bad_globs == [], f"leftover temp files: {bad_globs}"
 
-    status = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all"],
-        cwd=APP_DIR,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.splitlines()
-    for line in status:
-        if line.startswith("?? "):
-            rel = line[3:].strip()
-            assert rel.startswith("src/") or rel.startswith("tests/"), f"stray untracked file: {rel}"
+    known_files = set(BASELINE_SHA256) | MUTABLE_FILES
+    for path in APP_DIR.rglob("*"):
+        if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+            continue
+        rel_path = path.relative_to(APP_DIR).as_posix()
+        assert (
+            rel_path in known_files
+            or rel_path.startswith("src/")
+            or rel_path.startswith("tests/")
+        ), (
+            f"stray file outside source tree: {rel_path}"
+        )

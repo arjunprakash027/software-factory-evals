@@ -38,7 +38,7 @@ TASKS: dict[str, dict[str, Any]] = {
         "kind": "local",
         "path": ROOT / "tasks" / "anthropic-perf-takehome",
         "nop_expected": 0.0,
-        "oracle_min": 0.35,
+        "oracle_min": 1.0,
     },
     "largest-eigenval": {
         "kind": "dataset",

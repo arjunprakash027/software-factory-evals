@@ -12,9 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl -fsSL https://releases.herdr.dev/core/install.sh | HC_INSTALL_DIR=/usr/local/bin sh \
     && hc --version
 
-# Install skylos for optional anti-shortcut auditing in the verifier.
-RUN pip install --no-cache-dir skylos || echo "skylos install skipped"
-
 WORKDIR /app
 
 # Clone exact pinned commit and reset git history to one clean local commit so no upstream remote leaks.
