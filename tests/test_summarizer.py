@@ -218,6 +218,63 @@ class SummarizerTest(unittest.TestCase):
             )
         )
 
+    def test_model_cost_includes_failures_and_respects_reward_validity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "raw" / "run"
+            attempts = [
+                ("pass", 1.0, True, 0.25),
+                ("failure", 0.0, True, None),
+                ("invalid", 1.0, False, 0.125),
+            ]
+            for name, reward, valid, cost in attempts:
+                trial = job / name
+                (trial / "agent").mkdir(parents=True)
+                (trial / "result.json").write_text(json.dumps({
+                    "trial_name": name,
+                    "agent_result": {"cost_usd": cost},
+                    "verifier_result": {"rewards": {"reward": reward}},
+                    "reward_valid": valid,
+                }))
+                # Use the trace only when the result lacks a cost.
+                (trial / "agent" / "trajectory.json").write_text(json.dumps({
+                    "final_metrics": {"total_cost_usd": 0.125},
+                }))
+
+            (job / "pass" / "workspace").mkdir()
+            (job / "pass" / "workspace" / "history.jsonl").touch()
+            report = run_ab.render_summary(job.parent, Path(tmp) / "forge")
+            self.assertIn("| raw | $0.5 | 3/3 | 0 | 1 | $0.5 |", report)
+            self.assertIn("| $0.25 | recorded |", report)
+
+            (job / "result.json").write_text(json.dumps({
+                "n_total_trials": 3,
+                "stats": {"cost_usd": 0.75, "n_retries": 1},
+            }))
+            report = run_ab.render_summary(job.parent, Path(tmp) / "forge")
+            self.assertIn("| raw | $0.75 (partial) | 3/3 | 1 | 1 | ≥$0.75 |", report)
+
+    def test_unknown_zero_and_partial_step_costs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = Path(tmp)
+            result = trial / "result.json"
+            result.write_text(json.dumps({"agent_result": {"n_input_tokens": 500}}))
+            summary = run_ab.parse_trial(trial)
+            self.assertIsNone(summary.cost_usd)
+            self.assertEqual(summary.input_tokens, 500)
+
+            result.write_text(json.dumps({"agent_result": {"cost_usd": 0.0}}))
+            summary = run_ab.parse_trial(trial)
+            self.assertEqual(summary.cost_usd, 0.0)
+            self.assertTrue(summary.cost_complete)
+
+            result.write_text(json.dumps({"step_results": [
+                {"agent_result": {"cost_usd": 0.125}},
+                {"agent_result": {"cost_usd": None}},
+            ]}))
+            summary = run_ab.parse_trial(trial)
+            self.assertEqual(summary.cost_usd, 0.125)
+            self.assertFalse(summary.cost_complete)
+
 
 @unittest.skipUnless(HAS_HARBOR, "harbor package not installed in this interpreter")
 class TracedAgentParserTest(unittest.TestCase):

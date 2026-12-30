@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -67,6 +68,10 @@ class TrialSummary:
     input_tokens: int | None = None
     output_tokens: int | None = None
     cached_tokens: int | None = None
+    cost_usd: float | None = None
+    cost_complete: bool = False
+    reward_valid: bool | None = None
+    replay_recorded: bool = False
     tool_calls: int | None = None
     skill_read: bool | None = None
     failed_tests: list[str] = field(default_factory=list)
@@ -150,6 +155,13 @@ def _as_float(value: Any) -> float | None:
     return None
 
 
+def _read_cost(value: Any) -> float | None:
+    amount = _as_float(value)
+    if amount is not None and math.isfinite(amount) and amount >= 0:
+        return amount
+    return None
+
+
 def _apply_rewards_dict(summary: TrialSummary, rewards: dict[str, Any]) -> None:
     if summary.reward is None and "reward" in rewards:
         summary.reward = _as_float(rewards.get("reward"))
@@ -184,7 +196,9 @@ def _tool_call_reads_forge_skill(fn_name: str, args: Any) -> bool:
     return True
 
 
-def _parse_trajectory(path: Path) -> tuple[int, bool, tuple[int | None, int | None, int | None]] | None:
+def _parse_trajectory(
+    path: Path,
+) -> tuple[int, bool, tuple[int | None, int | None, int | None], float | None] | None:
     if not path.is_file():
         return None
     try:
@@ -213,7 +227,7 @@ def _parse_trajectory(path: Path) -> tuple[int, bool, tuple[int | None, int | No
         _as_int(fm.get("total_completion_tokens")),
         _as_int(fm.get("total_cached_tokens")),
     )
-    return tool_count, skill_read, tokens
+    return tool_count, skill_read, tokens, _read_cost(fm.get("total_cost_usd"))
 
 
 def _infer_task_name(trial_dir: Path, result_data: dict[str, Any]) -> str:
@@ -245,6 +259,8 @@ def parse_trial(trial_dir: Path) -> TrialSummary:
             summary.input_tokens, summary.output_tokens, summary.cached_tokens = (
                 _extract_token_breakdown(data)
             )
+            if isinstance(data.get("reward_valid"), bool):
+                summary.reward_valid = data["reward_valid"]
             exc_info = data.get("exception_info")
             if exc_info:
                 summary.error = str(exc_info.get("exception_type") or exc_info)[:120]
@@ -268,9 +284,13 @@ def parse_trial(trial_dir: Path) -> TrialSummary:
             except (OSError, ValueError):
                 pass
 
+    summary.replay_recorded = (trial_dir / "workspace" / "history.jsonl").is_file() or any(
+        trial_dir.glob("steps/*/workspace/history.jsonl")
+    )
+    trajectory_cost = None
     traj_info = _parse_trajectory(trial_dir / "agent" / "trajectory.json")
     if traj_info is not None:
-        tool_count, skill_read, (t_inp, t_out, t_cached) = traj_info
+        tool_count, skill_read, (t_inp, t_out, t_cached), trajectory_cost = traj_info
         summary.tool_calls = tool_count
         summary.skill_read = skill_read
         if summary.input_tokens is None:
@@ -279,6 +299,27 @@ def parse_trial(trial_dir: Path) -> TrialSummary:
             summary.output_tokens = t_out
         if summary.cached_tokens is None:
             summary.cached_tokens = t_cached
+
+    config = data.get("config") or {}
+    agent = data.get("agent_info") or {}
+    if config.get("source_trial") or agent.get("name") in {"nop", "oracle"}:
+        summary.cost_usd = 0.0
+        summary.cost_complete = True
+    elif data.get("step_results") and data.get("agent_result") is None:
+        costs = [
+            _read_cost((step.get("agent_result") or {}).get("cost_usd"))
+            for step in data["step_results"]
+        ]
+        known = [cost for cost in costs if cost is not None]
+        summary.cost_usd = sum(known) if known else None
+        summary.cost_complete = len(known) == len(costs)
+    else:
+        agent_result = data.get("agent_result")
+        if isinstance(agent_result, dict):
+            summary.cost_usd = _read_cost(agent_result.get("cost_usd"))
+        if summary.cost_usd is None:
+            summary.cost_usd = trajectory_cost
+        summary.cost_complete = summary.cost_usd is not None
 
     ctrf_path = trial_dir / "verifier" / "ctrf.json"
     if ctrf_path.is_file():
@@ -383,6 +424,61 @@ def _fmt_int(value: float | int | None) -> str:
     return "-" if value is None else str(int(round(value)))
 
 
+def _fmt_cost(value: float | None) -> str:
+    return "unknown" if value is None else f"${value:.6g}"
+
+
+def _cost_row(arm: str, paths: list[Path], trials: list[TrialSummary]) -> str:
+    jobs: dict[Path, list[TrialSummary]] = {}
+    for path, trial in zip(paths, trials):
+        jobs.setdefault(path.parent, []).append(trial)
+
+    subtotals = []
+    retries = 0
+    missing_trials = 0
+    for job, job_trials in jobs.items():
+        costs = [trial.cost_usd for trial in job_trials if trial.cost_usd is not None]
+        subtotal = sum(costs) if costs else None
+        try:
+            result = json.loads((job / "result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result = {}
+        if not isinstance(result, dict):
+            result = {}
+        stats = result.get("stats")
+        if not isinstance(stats, dict):
+            stats = {}
+        job_retries = _as_int(stats.get("n_retries")) or 0
+        retries += job_retries
+        expected = _as_int(result.get("n_total_trials")) or len(job_trials)
+        missing_trials += max(0, expected - len(job_trials))
+        job_cost = _read_cost(stats.get("cost_usd"))
+        if job_cost is not None and (job_retries or expected > len(job_trials)):
+            # Harbor keeps retry spend in job stats after deleting attempt files.
+            subtotal = job_cost if subtotal is None else max(subtotal, job_cost)
+        if subtotal is not None:
+            subtotals.append(subtotal)
+
+    successes = sum(
+        trial.reward is not None and trial.reward >= 1.0
+        and (trial.reward_valid if trial.reward_valid is not None else not trial.error)
+        for trial in trials
+    )
+    priced = sum(trial.cost_complete for trial in trials)
+    total = sum(subtotals) if subtotals else None
+    complete = priced == len(trials) and not retries and not missing_trials
+    per_success = _fmt_cost(total / successes) if total is not None and successes else "unknown"
+    spend = _fmt_cost(total)
+    if total is not None and not complete:
+        spend += " (partial)"
+        if successes:
+            per_success = f"≥{per_success}"
+    return (
+        f"| {arm} | {spend} | {priced}/{len(trials) + missing_trials} | {retries} | "
+        f"{successes} | {per_success if successes else '-'} |"
+    )
+
+
 def _forge_gate(trial: TrialSummary, arm: str) -> str:
     if arm != "forge":
         return "-"
@@ -411,8 +507,10 @@ def _forge_gate_summary(trials: list[TrialSummary], arm: str) -> str:
 
 
 def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None) -> str:
-    raw_trials = [parse_trial(d) for d in find_trial_dirs(raw_dir)]
-    forge_trials = [parse_trial(d) for d in find_trial_dirs(forge_dir)]
+    raw_paths = find_trial_dirs(raw_dir)
+    forge_paths = find_trial_dirs(forge_dir)
+    raw_trials = [parse_trial(d) for d in raw_paths]
+    forge_trials = [parse_trial(d) for d in forge_paths]
     raw_st = _arm_stats(raw_trials)
     forge_st = _arm_stats(forge_trials)
     all_trials = raw_trials + forge_trials
@@ -469,19 +567,28 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
                 f"| {label} | {st['count']} | {st['passes']}/{st['scored']} | {pk} | {mr} | {ms} | {tok} | {mtools} | {sread} | {fgate} |"
             )
 
-    lines.extend(["", "## Per-Trial Details", ""])
+    lines.extend([
+        "", "## Model Cost", "",
+        "| Arm | Known Model USD | Final Trials With Cost | Retries | Verified Successes | USD per Success |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        _cost_row("raw", raw_paths, raw_trials),
+        _cost_row("forge", forge_paths, forge_trials),
+        "", "Verified successes have valid rewards of at least 1.0. "
+        "Partial totals include recorded spend. The cost per verified success is then a lower bound.",
+        "", "## Per-Trial Details", "",
+    ])
     if has_cycles:
         lines.append(
-            "| Arm | Task | Trial | Reward | Cycles | Speedup | Tamper Free | Tests | Sec | In/Out/Cached Tok | Tools | forge/SKILL.md Read | Forge Gate | Failures / Error |"
+            "| Arm | Task | Trial | Reward | Cycles | Speedup | Tamper Free | Tests | Sec | In/Out/Cached Tok | Tools | forge/SKILL.md Read | Forge Gate | Failures / Error | Model USD | Replay |"
         )
         lines.append(
-            "| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | --- |"
+            "| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | --- | ---: | --- |"
         )
     else:
         lines.append(
-            "| Arm | Trial | Reward | Tests | Sec | In/Out/Cached Tok | Tools | forge/SKILL.md Read | Forge Gate | Failures / Error |"
+            "| Arm | Trial | Reward | Tests | Sec | In/Out/Cached Tok | Tools | forge/SKILL.md Read | Forge Gate | Failures / Error | Model USD | Replay |"
         )
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |")
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: | --- |")
 
     for label, trials in [("raw", raw_trials), ("forge", forge_trials)]:
         for t in trials:
@@ -497,16 +604,20 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
             sread = "-" if t.skill_read is None else ("yes" if t.skill_read else "no")
             fgate = _forge_gate(t, label)
             note = ", ".join(t.failed_tests) if t.failed_tests else (t.error or "none")
+            cost = _fmt_cost(t.cost_usd)
+            if t.cost_usd is not None and not t.cost_complete:
+                cost += " (partial)"
+            replay = "recorded" if t.replay_recorded else "-"
             if has_cycles:
                 cyc = "-" if t.cycles is None or t.cycles <= 0 else str(t.cycles)
                 spd = "-" if t.speedup is None or t.speedup <= 0 else f"{t.speedup:.2f}x"
                 tf = "-" if t.tamper_free is None else ("yes" if t.tamper_free == 1 else "no")
                 lines.append(
-                    f"| {label} | `{t.task_name}` | `{t.trial_dir}` | {rw} | {cyc} | {spd} | {tf} | {tests} | {sec} | {tok} | {tools} | {sread} | {fgate} | {note} |"
+                    f"| {label} | `{t.task_name}` | `{t.trial_dir}` | {rw} | {cyc} | {spd} | {tf} | {tests} | {sec} | {tok} | {tools} | {sread} | {fgate} | {note} | {cost} | {replay} |"
                 )
             else:
                 lines.append(
-                    f"| {label} | `{t.trial_dir}` | {rw} | {tests} | {sec} | {tok} | {tools} | {sread} | {fgate} | {note} |"
+                    f"| {label} | `{t.trial_dir}` | {rw} | {tests} | {sec} | {tok} | {tools} | {sread} | {fgate} | {note} | {cost} | {replay} |"
                 )
     lines.append("")
     return "\n".join(lines)
@@ -557,6 +668,7 @@ def run_ab(
     agent: str = DEFAULT_AGENT,
     out: Path = ROOT / "results" / "ab-summary.md",
     tasks: list[str] | None = None,
+    record: bool = False,
 ) -> int:
     selected = tasks or ["csv-report-fix"]
     ts = time.strftime("%Y%m%d-%H%M%S")
@@ -565,7 +677,7 @@ def run_ab(
         "AGY_FORCE_AUTH_JSON": "1",
         "PYTHONPATH": f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT),
     }
-    skills = resolve_skills()
+    skills = resolve_skills() if only != "raw" else []
     raw_root = jobs_dir / f"raw-{ts}"
     forge_root = jobs_dir / f"forge-{ts}"
 
@@ -574,35 +686,25 @@ def run_ab(
         raw_dir = raw_root / task_key if len(selected) > 1 else raw_root
         forge_dir = forge_root / task_key if len(selected) > 1 else forge_root
 
-        if only in (None, "raw"):
-            cmd_raw = [
+        for arm, job_dir in (("raw", raw_dir), ("forge", forge_dir)):
+            if only is not None and arm != only:
+                continue
+            cmd = [
                 "harbor", "run",
                 *src_args,
                 "-a", agent,
                 "-m", model,
                 "-k", str(k),
                 "-n", "1",
-                "--jobs-dir", str(raw_dir),
+                "--jobs-dir", str(job_dir),
                 "--job-name", "run",
             ]
-            rc = _run_harbor(cmd_raw, extra_env=env)
-            if rc != 0:
-                return rc
-
-        if only in (None, "forge"):
-            cmd_forge = [
-                "harbor", "run",
-                *src_args,
-                "-a", agent,
-                "-m", model,
-                "-k", str(k),
-                "-n", "1",
-                "--jobs-dir", str(forge_dir),
-                "--job-name", "run",
-            ]
-            for s in skills:
-                cmd_forge.extend(["--skill", str(s)])
-            rc = _run_harbor(cmd_forge, extra_env=env)
+            if record:
+                cmd.append("--record")
+            if arm == "forge":
+                for skill in skills:
+                    cmd.extend(["--skill", str(skill)])
+            rc = _run_harbor(cmd, extra_env=env)
             if rc != 0:
                 return rc
 
@@ -625,6 +727,7 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Task key to run (repeatable: {', '.join(TASKS)}, all; default: csv-report-fix)",
     )
     parser.add_argument("--only", choices=["raw", "forge"], default=None)
+    parser.add_argument("--record", action="store_true", help="Record workspace changes for A/B replay")
     parser.add_argument("--k", type=int, default=3)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--agent", default=DEFAULT_AGENT)
@@ -632,6 +735,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summarize", nargs=2, metavar=("RAW_JOB_DIR", "FORGE_JOB_DIR"))
     parser.add_argument("--out", type=Path, default=ROOT / "results" / "ab-summary.md")
     args = parser.parse_args(argv)
+    if args.record and not args.ab:
+        parser.error("--record requires --ab")
 
     tasks = _expand_tasks(args.tasks)
 
@@ -646,6 +751,7 @@ def main(argv: list[str] | None = None) -> int:
             agent=args.agent,
             out=args.out,
             tasks=tasks,
+            record=args.record,
         )
     if args.summarize:
         raw_dir, forge_dir = Path(args.summarize[0]), Path(args.summarize[1])

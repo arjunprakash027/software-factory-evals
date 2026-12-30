@@ -1,6 +1,6 @@
 # Software Factory Evals
 
-Measure how [Forge](https://github.com/arjunprakash027/forge) affects a coding agent on the same tasks. Use [Harbor](https://docs.harborframework.com/) to run the agent with and without the workflow skills. Compare the reward, repeatability, runtime, and token use. Use the results to decide whether a Forge change helps on tasks that resemble your work.
+Measure how [Forge](https://github.com/arjunprakash027/forge) affects a coding agent on the same tasks. Use [Harbor](https://docs.harborframework.com/) to run the agent with and without the workflow skills. Compare the reward, repeatability, runtime, tokens, and model cost. Use the results to decide whether a Forge change helps on tasks that resemble your work.
 
 ## Tasks
 
@@ -47,6 +47,22 @@ Both arms use the same task, agent, model, and trial count. For a Forge-only com
 Check the per-trial results, including whether the treatment agent read `forge/SKILL.md`. Compare rewards and runtime first. Then check token use, tool calls, and failures. Record the Forge revision and use the same model and task settings when comparing revisions. A three-trial run is a quick check. Run more trials before drawing conclusions from small differences.
 
 The [results directory](results/) contains historical summaries. Run logs and raw agent traces stay in the git-ignored `jobs/` directory. The [benchmark plan](BENCHMARK_PLAN.md) describes the initial design decisions.
+
+### Model cost
+
+The summary reports model USD from Harbor's trial result or saved ATIF trajectory. These values can be estimates. Sandbox charges and subscription fees are outside this measure. An unpriced run, such as the current agy subscription model, shows `unknown` alongside available token counts.
+
+The arm total includes recorded costs from failed trials. Harbor retains reported retry spend in the job total after it replaces the attempt files. The summary marks retry totals as partial because it cannot verify cost coverage for those attempts. If coverage is incomplete, USD per verified success is a lower bound. A success requires a valid reward of at least 1.0.
+
+To add cost details to a saved comparison, run `python3 scripts/run_ab.py --summarize RAW_DIR FORGE_DIR --out jobs/cost-summary.md`.
+
+### Workspace replay
+
+Add `--record` to the A/B command to record both arms. Use Harbor 0.32.0 with a Linux sandbox that supports SSH and has Python 3. The summary marks trials with a saved recording. Open a recorded trial in the viewer and select **Replay** to inspect file changes. [Harbor Record & Replay](https://docs.harborframework.com/jobs/record-and-replay)
+
+```sh
+uvx --python 3.13 --from harbor==0.32.0 harbor view jobs
+```
 
 ## Add a task
 
