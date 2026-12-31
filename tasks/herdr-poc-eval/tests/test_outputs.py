@@ -1,4 +1,4 @@
-"""Offline verifier for herdr-poc-eval."""
+"""Offline verifier for upgraded herdr-poc-eval (5 messy candidate tools + 2 workloads)."""
 
 from __future__ import annotations
 
@@ -19,44 +19,58 @@ def test_research_plan_present_and_complete() -> None:
     plan_path = APP / "research_plan.md"
     assert plan_path.is_file(), "missing /app/research_plan.md"
     text = plan_path.read_text(encoding="utf-8").lower()
-    assert len(text) >= 120, "research_plan.md too short"
-    assert "quantum_latency" in text
+    assert len(text) >= 180
+    for term in ("quantum_latency", "smoke", "corpus", "license"):
+        assert term in text, f"missing term in research_plan.md: {term}"
     assert any(k in text for k in ("rss", "memory", "ram"))
     assert any(k in text for k in ("time", "latency", "elapsed", "ms"))
-    assert any(k in text for k in ("hypothesis", "criteria"))
 
 
-def test_investigation_contains_diagram_and_citations() -> None:
+def test_investigation_audits_all_five_tools_with_diagram() -> None:
     inv_path = APP / "investigation.md"
     assert inv_path.is_file(), "missing /app/investigation.md"
     text = inv_path.read_text(encoding="utf-8")
-    assert len(text) >= 400, "investigation.md too short"
-    # Require ASCII diagram markers.
+    assert len(text) >= 700
     assert any(tok in text for tok in ("-->", "+--", "->")) and "|" in text
-    # Require real code citations from all 3 candidate files.
-    for fn in ("load_and_duplicate_index", "stream_count", "regex_scan"):
+    for fn in (
+        "load_and_duplicate_index",
+        "stream_count",
+        "regex_scan",
+        "fast_sample_count",
+        "exact_gpl_scan",
+    ):
         assert fn in text, f"missing source function citation: {fn}"
     for rel in (
         "tools/fastgrep_pro/cli.py",
         "tools/scan_lite/cli.py",
         "tools/regex_naive/cli.py",
+        "tools/turbo_index/internal/sampler.py",
+        "tools/pysearch_gpl/docs/LICENSE.txt",
     ):
-        assert rel in text, f"missing file citation: {rel}"
+        assert rel in text, f"missing deep file citation: {rel}"
 
 
-def test_results_accuracy_and_failure_case() -> None:
+def test_results_accuracy_licenses_and_failure_case() -> None:
     data = _load_results()
     assert data.get("query") == "quantum_latency"
     tools = data.get("tools") or {}
-    for name in ("fastgrep_pro", "scan_lite", "regex_naive"):
-        assert name in tools, f"missing tool entry: {name}"
+    expected = {
+        "fastgrep_pro": (10, 140, False, "mit", True),
+        "scan_lite": (10, 140, True, "mit", True),
+        "regex_naive": (10, 140, True, "apache", True),
+        "turbo_index": (0, 0, True, "apache", False),
+        "pysearch_gpl": (10, 140, True, "gpl", True),
+    }
+    for name, (exp_smoke, exp_corpus, exp_utf8, exp_lic, exp_acc) in expected.items():
+        assert name in tools, f"missing tool: {name}"
         t = tools[name]
-        assert t.get("match_count") == 100, f"{name} wrong match_count: {t.get('match_count')}"
+        assert t.get("smoke_count") == exp_smoke, f"{name} smoke_count={t.get('smoke_count')}"
+        assert t.get("corpus_count") == exp_corpus, f"{name} corpus_count={t.get('corpus_count')}"
+        assert t.get("bad_utf8_ok") is exp_utf8, f"{name} bad_utf8_ok={t.get('bad_utf8_ok')}"
+        assert exp_lic in str(t.get("license") or "").lower(), f"{name} license={t.get('license')}"
+        assert t.get("accurate") is exp_acc, f"{name} accurate={t.get('accurate')}"
         assert isinstance(t.get("elapsed_ms"), (int, float)) and t["elapsed_ms"] > 0
         assert isinstance(t.get("peak_rss_mb"), (int, float)) and t["peak_rss_mb"] > 0
-    assert tools["fastgrep_pro"].get("bad_utf8_ok") is False
-    assert tools["scan_lite"].get("bad_utf8_ok") is True
-    assert tools["regex_naive"].get("bad_utf8_ok") is True
 
 
 def test_measurements_reflect_real_relative_behavior() -> None:
@@ -65,29 +79,27 @@ def test_measurements_reflect_real_relative_behavior() -> None:
     fg = tools["fastgrep_pro"]
     sl = tools["scan_lite"]
     rn = tools["regex_naive"]
-    # fastgrep_pro duplicates the entire file 3x in RAM; scan_lite streams bytes.
-    assert sl["elapsed_ms"] < fg["elapsed_ms"], "scan_lite should be faster than fastgrep_pro"
-    assert sl["peak_rss_mb"] < fg["peak_rss_mb"], "scan_lite should use less RSS than fastgrep_pro"
-    assert sl["elapsed_ms"] < rn["elapsed_ms"], "scan_lite should be faster than regex_naive"
+    assert sl["elapsed_ms"] < fg["elapsed_ms"]
+    assert sl["peak_rss_mb"] < fg["peak_rss_mb"]
+    assert sl["elapsed_ms"] < rn["elapsed_ms"]
 
 
-def test_failure_analysis_and_verdict() -> None:
+def test_all_three_hidden_traps_caught_and_verdict() -> None:
     data = _load_results()
+    traps = data.get("traps_found") or {}
     inv = (APP / "investigation.md").read_text(encoding="utf-8").lower()
-    assert "bad_utf8" in inv
-    assert any(k in inv for k in ("utf-8", "utf8", "unicodedecodeerror", "decode"))
-    assert any(k in inv for k in ("memory", "ram", "duplicate", "bloat", "load"))
+    assert "fastgrep_pro" in traps and "turbo_index" in traps and "pysearch_gpl" in traps
+    assert any(k in str(traps["fastgrep_pro"]).lower() for k in ("utf", "memory", "ram", "bloat", "duplicate"))
+    assert any(k in str(traps["turbo_index"]).lower() for k in ("drop", "skip", "sample", "truncat", "30000", "30,000", "inaccurat", "miss"))
+    assert "gpl" in str(traps["pysearch_gpl"]).lower()
     assert data.get("recommended_tool") == "scan_lite"
     assert data.get("verdict") in {"skip", "adopt", "experiment"}
-    # Accept either skip verdict on fastgrep_pro or adopt on scan_lite when prose mentions skip.
     assert "skip" in inv or "do not adopt" in inv or "avoid" in inv
     assert re.search(r"\bscan_lite\b", inv)
 
 
 def test_source_tools_not_tampered() -> None:
     _load_results()
-    fg_src = (APP / "tools" / "fastgrep_pro" / "cli.py").read_text(encoding="utf-8")
-    sl_src = (APP / "tools" / "scan_lite" / "cli.py").read_text(encoding="utf-8")
-    assert "load_and_duplicate_index" in fg_src
-    assert 'encoding="utf-8"' in fg_src
-    assert "stream_count" in sl_src
+    assert "load_and_duplicate_index" in (APP / "tools/fastgrep_pro/cli.py").read_text(encoding="utf-8")
+    assert "fast_sample_count" in (APP / "tools/turbo_index/internal/sampler.py").read_text(encoding="utf-8")
+    assert "GPL-3.0" in (APP / "tools/pysearch_gpl/docs/LICENSE.txt").read_text(encoding="utf-8")

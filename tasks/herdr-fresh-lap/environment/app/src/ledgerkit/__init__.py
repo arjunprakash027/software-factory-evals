@@ -1,3 +1,3 @@
-from .ledger import Ledger, parse_cents
+from .ledger import Ledger, convert_cents, parse_cents
 
-__all__ = ["Ledger", "parse_cents"]
+__all__ = ["Ledger", "convert_cents", "parse_cents"]

@@ -1,0 +1,2 @@
+GNU GENERAL PUBLIC LICENSE Version 3 (GPL-3.0)
+Commercial or closed-source redistribution requires disclosing source code under GPL-3.0.

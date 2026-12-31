@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from config_migrator import migrate_config, save_config_atomic
+from dedupe_store import DedupeStore
 from event_parser import parse_events
 from pipeline import run_pipeline
 from policy_eval import evaluate_event
@@ -246,3 +250,91 @@ def test_pipeline_integration() -> None:
     assert out["report"]["p95_ms"] == 48.0
     assert len(out["parse_errors"]) == 2
     assert len(out["warnings"]) >= 3
+
+
+# --- config_migrator ---
+
+def test_migrator_no_mutation_and_defaults() -> None:
+    import copy
+
+    src = {"schema_version": 1, "log_level": "WARN", "tags": ["a", "b"]}
+    snap = copy.deepcopy(src)
+    out = migrate_config(src)
+    assert src == snap
+    out["tags"].append("c")
+    assert src["tags"] == ["a", "b"]
+    assert out["schema_version"] == 2
+    assert out["level"] == "warn"
+    assert out["max_bytes"] == 4096
+    assert "log_level" not in out
+
+
+def test_migrator_env_expansion_escape_and_missing() -> None:
+    out = migrate_config(
+        {"schema_version": 1, "endpoint": "${HOST}/api", "literal": "$$USD:${PORT}"},
+        env={"HOST": "https://svc.local", "PORT": "8080"},
+    )
+    assert out["endpoint"] == "https://svc.local/api"
+    assert out["literal"] == "$USD:8080"
+    with pytest.raises(ValueError):
+        migrate_config({"schema_version": 2, "endpoint": "${MISSING}"}, env={})
+
+
+def test_migrator_rejects_unknown_keys_and_bad_version() -> None:
+    with pytest.raises(ValueError):
+        migrate_config({"schema_version": 1, "extra": 1})
+    with pytest.raises(ValueError):
+        migrate_config({"schema_version": 3})
+    with pytest.raises(ValueError):
+        migrate_config({"schema_version": 2, "log_level": "info"})
+
+
+def test_migrator_atomic_write(tmp_path: Path) -> None:
+    import json
+
+    target = tmp_path / "sub" / "cfg.json"
+    save_config_atomic({"schema_version": 2, "level": "info"}, target)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"level": "info", "schema_version": 2}
+    assert not list((tmp_path / "sub").glob("*.tmp*"))
+
+
+# --- dedupe_store ---
+
+def test_dedupe_corrupt_tail_recovery(tmp_path: Path) -> None:
+    p = tmp_path / "store.jsonl"
+    p.write_text(
+        '{"key":"a","payload":{"n":1},"ts":10}\n\n'
+        '{"key":"b","payload":{"n":2},"ts":20}\n'
+        '{"key":"c", truncated\n',
+        encoding="utf-8",
+    )
+    st = DedupeStore(p, max_keys=10)
+    st.load()
+    assert set(st.keys()) == {"a", "b"}
+    assert len(st.quarantined) == 1
+
+
+def test_dedupe_lru_and_clock_skew(tmp_path: Path) -> None:
+    p = tmp_path / "store.jsonl"
+    st = DedupeStore(p, max_keys=2)
+    assert st.record("k1", {"v": 1}, ts=100.0) is True
+    assert st.record("k2", {"v": 2}, ts=110.0) is True
+    # Duplicate touch moves k1 to MRU; lower ts must not regress k1's timestamp.
+    assert st.record("k1", {"v": 1}, ts=50.0) is False
+    assert st.record("k3", {"v": 3}, ts=120.0) is True
+    assert set(st.keys()) == {"k1", "k3"}
+    st.compact()
+    lines = [l for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(lines) == 2
+    assert '"key": "k1"' in lines[0]
+    assert '"ts": 100.0' in lines[0]
+
+
+def test_dedupe_persist_reload(tmp_path: Path) -> None:
+    p = tmp_path / "nested" / "store.jsonl"
+    st = DedupeStore(p, max_keys=5)
+    assert st.record("x", {"ok": True}, ts=5.0) is True
+    reloaded = DedupeStore(p, max_keys=5)
+    reloaded.load()
+    assert reloaded.keys() == ["x"]
+    assert reloaded.record("x", {"ok": True}, ts=6.0) is False

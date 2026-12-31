@@ -349,3 +349,145 @@ def render_markdown(report: dict[str, Any], *, note: str = "") -> str:
         lines.extend(["", f"Note: {_escape_md(str(note))}"])
     return "\n".join(lines) + "\n"
 PY
+
+cat >/app/packages/config_migrator/src/config_migrator/migrator.py <<'PY'
+"""Config migrator (reference implementation)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+_ALLOWED_V2_KEYS = frozenset({"schema_version", "level", "max_bytes", "endpoint", "literal", "tags"})
+_ENV_TOKEN_RE = re.compile(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_value(value: Any, env: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        def _repl(match: re.Match[str]) -> str:
+            if match.group(0) == "$$":
+                return "$"
+            var = match.group(1)
+            if var not in env:
+                raise ValueError(f"missing environment variable: {var}")
+            return env[var]
+        return _ENV_TOKEN_RE.sub(_repl, value)
+    if isinstance(value, list):
+        return [_expand_value(item, env) for item in value]
+    if isinstance(value, dict):
+        return {k: _expand_value(v, env) for k, v in value.items()}
+    return copy.deepcopy(value)
+
+
+def migrate_config(raw: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("config must be a dict")
+    version = raw.get("schema_version")
+    if version not in (1, 2) or isinstance(version, bool):
+        raise ValueError(f"unsupported schema_version: {version!r}")
+    allowed = _ALLOWED_V2_KEYS | ({"log_level"} if version == 1 else set())
+    unknown = set(raw.keys()) - allowed
+    if unknown:
+        raise ValueError(f"unknown config keys: {sorted(unknown)}")
+    env_map = dict(os.environ) if env is None else env
+    out = _expand_value(raw, env_map)
+    if version == 1 and "log_level" in out:
+        out["level"] = str(out.pop("log_level")).strip().lower()
+    elif "level" in out:
+        out["level"] = str(out["level"]).strip().lower()
+    out.setdefault("level", "info")
+    out.setdefault("max_bytes", 4096)
+    out["schema_version"] = 2
+    return out
+
+
+def save_config_atomic(cfg: dict[str, Any], path: str | Path) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+PY
+
+cat >/app/packages/dedupe_store/src/dedupe_store/store.py <<'PY'
+"""Persistent dedupe store (reference implementation)."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+
+class DedupeStore:
+    def __init__(self, path: str | Path, *, max_keys: int = 1000) -> None:
+        self.path = Path(path)
+        self.max_keys = max(1, int(max_keys))
+        self._seen: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.quarantined: list[str] = []
+
+    def _evict(self) -> None:
+        while len(self._seen) > self.max_keys:
+            self._seen.popitem(last=False)
+
+    def load(self) -> None:
+        self._seen.clear()
+        self.quarantined.clear()
+        if not self.path.is_file():
+            return
+        for raw_line in self.path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                self.quarantined.append(raw_line)
+                continue
+            if not isinstance(rec, dict) or "key" not in rec:
+                self.quarantined.append(raw_line)
+                continue
+            key = str(rec["key"])
+            if key in self._seen:
+                old_ts = float(self._seen[key].get("ts") or 0.0)
+                new_ts = float(rec.get("ts") or 0.0)
+                self._seen[key]["ts"] = max(old_ts, new_ts)
+                self._seen.move_to_end(key)
+            else:
+                self._seen[key] = {
+                    "key": key,
+                    "payload": rec.get("payload"),
+                    "ts": float(rec.get("ts") or 0.0),
+                }
+                self._evict()
+
+    def record(self, key: str, payload: dict[str, Any], *, ts: float = 0.0) -> bool:
+        if key in self._seen:
+            old_ts = float(self._seen[key].get("ts") or 0.0)
+            self._seen[key]["ts"] = max(old_ts, float(ts))
+            self._seen.move_to_end(key)
+            return False
+        entry = {"key": key, "payload": payload, "ts": float(ts)}
+        self._seen[key] = entry
+        self._evict()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, sort_keys=True) + "\n")
+        return True
+
+    def compact(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(self._seen[k], sort_keys=True) for k in sorted(self._seen)]
+        tmp = self.path.with_suffix(self.path.suffix + f".tmp.{os.getpid()}")
+        tmp.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def keys(self) -> list[str]:
+        return list(self._seen.keys())
+PY

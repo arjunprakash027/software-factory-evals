@@ -4,7 +4,7 @@ set -euo pipefail
 mkdir -p /logs/verifier
 chmod 700 /tests /logs/verifier
 
-export PYTHONPATH="/app/packages/event_parser/src:/app/packages/policy_eval/src:/app/packages/report_gen/src:/app/packages/pipeline/src"
+export PYTHONPATH="/app/packages/event_parser/src:/app/packages/policy_eval/src:/app/packages/report_gen/src:/app/packages/config_migrator/src:/app/packages/dedupe_store/src:/app/packages/pipeline/src"
 
 set +e
 pytest --ctrf /logs/verifier/ctrf.json /tests/test_outputs.py -rA

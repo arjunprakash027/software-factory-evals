@@ -1,0 +1,3 @@
+{"tx_id":"j1","lines":[["bank",-1000],["cash",1000]],"memo":"first","ts":"2026-05-01T10:00:00Z"}
+{"tx_id":"j2","lines":[["cash",-250],["bank",250]],"memo":"coffee, \"hot\"","ts":"2026-05-02T10:00:00Z"}
+{"tx_id":"j3","lines":[["bank",-999

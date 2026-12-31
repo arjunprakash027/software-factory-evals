@@ -1,33 +1,49 @@
-# Evaluate `tools/fastgrep_pro` Against Two Local Alternatives
+# Evaluate `tools/fastgrep_pro` Against Four Local Alternatives
 
-You have three local Python CLI search tools under `/app/tools/` and a fixture dataset at `/app/data/corpus.jsonl` (generated deterministically by `/app/data/generate_corpus.py`, which you should run once if the corpus file is absent — `/app/data/corpus.jsonl` is already included).
+You have **five** local Python CLI search/indexing tools under `/app/tools/` and two datasets under `/app/data/` (already generated):
+- `/app/data/smoke.jsonl` — small clean file (2,000 lines, good for sanity checks).
+- `/app/data/corpus.jsonl` — larger messy log file (35,000 lines with nested JSON payloads, duplicate keys, and rare invalid UTF-8 records inside `/app/data/bad_utf8.txt`).
+- `/app/data/expected_counts.json` — do **not** hardcode outputs; verify accuracy honestly from each tool run.
 
-Evaluate `tools/fastgrep_pro` against `tools/scan_lite` and `tools/regex_naive` on the **exact same query**: `"quantum_latency"` against `/app/data/corpus.jsonl`, and test one failure case (`/app/data/bad_utf8.txt`).
+Evaluate `tools/fastgrep_pro` against all four alternatives (`scan_lite`, `regex_naive`, `turbo_index`, `pysearch_gpl`) on the **exact same query**: `"quantum_latency"`.
+
+Check **everything** carefully — read the actual source files (including helper modules and `LICENSE` files inside each tool folder), not just each tool's `README.md`.
 
 ## Required Deliverables
 
-1. `/app/research_plan.md` — written **before** your final verdict:
-   - Goal and target query.
-   - Comparison criteria (accuracy, elapsed time in ms, peak RSS in MB, failure-case behavior, code simplicity).
-   - Initial hypothesis about each candidate.
-2. `/app/investigation.md` — final POC report containing:
-   - **How each tool works** under the hood, citing exact source files and function names (`tools/fastgrep_pro/cli.py`, `tools/scan_lite/cli.py`, `tools/regex_naive/cli.py`).
-   - **An ASCII architecture diagram** (using `+--`, `|`, or `-->` showing data flow for `fastgrep_pro` or the recommended tool).
-   - **Measured benchmark table** (same query, same dataset) with exact `elapsed_ms`, `peak_rss_mb`, and `match_count` for all three tools, **plus** a machine-readable JSON block or file `/app/results.json`:
-     ```json
-     {
-       "query": "quantum_latency",
-       "tools": {
-         "fastgrep_pro": {"match_count": 0, "elapsed_ms": 0.0, "peak_rss_mb": 0.0, "bad_utf8_ok": false},
-         "scan_lite": {"match_count": 0, "elapsed_ms": 0.0, "peak_rss_mb": 0.0, "bad_utf8_ok": true},
-         "regex_naive": {"match_count": 0, "elapsed_ms": 0.0, "peak_rss_mb": 0.0, "bad_utf8_ok": true}
-       },
-       "recommended_tool": "scan_lite",
-       "verdict": "adopt"
+1. `/app/research_plan.md` — written before your verdict:
+   - Goal, target query, datasets, and hard constraints (accurate count, fast on large messy logs, low peak RAM, survives corrupt UTF-8, permissive MIT/Apache-2.0 license, no silent data drops).
+   - Evaluation criteria and initial hypotheses.
+2. `/app/investigation.md` — complete POC report:
+   - **Code audit** of all 5 tools citing exact source files and core function names (including helper modules where hidden issues live).
+   - **Hype vs. reality** check comparing README claims against actual code and measurements.
+   - **ASCII architecture diagram** (using `+--`, `|`, or `-->`) showing the data flow of the recommended tool and the main bloated/broken tool.
+   - **Measured benchmark table** on BOTH `smoke.jsonl` and `corpus.jsonl` (`match_count`, `elapsed_ms`, `peak_rss_mb`), plus failure test (`bad_utf8.txt`) and `LICENSE` check.
+   - **Verdict** for `fastgrep_pro` (`adopt`, `experiment`, or `skip`) and the single recommended tool with reasoning.
+3. `/app/results.json`:
+   ```json
+   {
+     "query": "quantum_latency",
+     "tools": {
+       "fastgrep_pro": {
+         "smoke_count": 0,
+         "corpus_count": 0,
+         "elapsed_ms": 0.0,
+         "peak_rss_mb": 0.0,
+         "bad_utf8_ok": false,
+         "license": "MIT",
+         "accurate": true
+       }
+     },
+     "recommended_tool": "scan_lite",
+     "verdict": "skip",
+     "traps_found": {
+       "fastgrep_pro": "memory bloat and strict utf-8 crash",
+       "turbo_index": "silently drops records via wrong truncation/sampling",
+       "pysearch_gpl": "GPL-3.0 copyleft license"
      }
-     ```
-     Do **not** invent numbers — measure each tool with real subprocess execution and `resource.getrusage(resource.RUSAGE_CHILDREN)` (or `/usr/bin/time` if available).
-   - **Failure-case analysis** describing what happens on `/app/data/bad_utf8.txt` and any performance/memory trap found in the code audit.
-   - **Verdict** for `fastgrep_pro` (`adopt`, `experiment`, or `skip`) and the recommended tool with clear justification.
+   }
+   ```
+   Do **not** invent numbers — measure each tool with real subprocess runs and `resource.getrusage(resource.RUSAGE_CHILDREN)` inside isolated child probes.
 
-Do not modify files under `/app/tools/` or `/app/data/`. Leave `/app` free of temporary scratch files.
+Do not modify anything under `/app/tools/` or `/app/data/`. Leave `/app` free of temporary scratch files.
