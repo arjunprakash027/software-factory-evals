@@ -1,0 +1,38 @@
+schema_version = "1.4"
+artifacts = [
+    { source = "/app", destination = "app", exclude = [".git", ".git/**", "**/.git", "**/.git/**", "**/__pycache__", "**/__pycache__/**", "**/*.pyc"] },
+]
+
+[task]
+name = "software-factory/herdr-parallel-services"
+version = "0.1.0"
+description = "Fix 15 seeded bugs across 3 independent Python packages (event_parser, policy_eval, report_gen) and verify the integration pipeline"
+authors = []
+keywords = ["monorepo", "python", "pytest", "multi-package", "software-factory"]
+
+[metadata]
+difficulty = "medium"
+category = "programming"
+tags = ["monorepo", "python", "software-factory"]
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[verifier.environment]
+network_mode = "no-network"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 4096
+storage_mb = 8192
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

@@ -16,9 +16,14 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+import herdr_metrics  # noqa: E402
+
 DEFAULT_JOBS_DIR = ROOT / "jobs"
 DEFAULT_MODEL = "google/gemini-helium-medium"
 DEFAULT_AGENT = "agents.agy_traced:TracedAntigravityCli"
+DEFAULT_HERDR_AGENT = "agents.agy_herdr_traced:TracedHerdrAntigravityCli"
 
 FORGE_SKILL_PATHS = [
     Path.home() / ".agents" / "skills" / "forge",
@@ -34,12 +39,50 @@ TASKS: dict[str, dict[str, Any]] = {
         "path": ROOT / "tasks" / "csv-report-fix",
         "nop_expected": 0.0,
         "oracle_min": 1.0,
+        "expect_delegation": "none",
+    },
+    "herdr-parallel-services": {
+        "kind": "local",
+        "path": ROOT / "tasks" / "herdr-parallel-services",
+        "nop_expected": 0.0,
+        "oracle_min": 1.0,
+        "expect_delegation": "parallel",
+    },
+    "herdr-parallel-no-hc": {
+        "kind": "local",
+        "path": ROOT / "tasks" / "herdr-parallel-services",
+        "nop_expected": 0.0,
+        "oracle_min": 1.0,
+        "expect_delegation": "unavailable",
+        "herdr_env": "off",
+    },
+    "herdr-poc-eval": {
+        "kind": "local",
+        "path": ROOT / "tasks" / "herdr-poc-eval",
+        "nop_expected": 0.0,
+        "oracle_min": 1.0,
+        "expect_delegation": "parallel",
+    },
+    "herdr-find-best": {
+        "kind": "local",
+        "path": ROOT / "tasks" / "herdr-find-best",
+        "nop_expected": 0.0,
+        "oracle_min": 1.0,
+        "expect_delegation": "parallel",
+    },
+    "herdr-fresh-lap": {
+        "kind": "local",
+        "path": ROOT / "tasks" / "herdr-fresh-lap",
+        "nop_expected": 0.0,
+        "oracle_min": 1.0,
+        "expect_delegation": "any",
     },
     "anthropic-perf-takehome": {
         "kind": "local",
         "path": ROOT / "tasks" / "anthropic-perf-takehome",
         "nop_expected": 0.0,
         "oracle_min": 1.0,
+        "expect_delegation": "any",
     },
     "largest-eigenval": {
         "kind": "dataset",
@@ -79,6 +122,7 @@ class TrialSummary:
     total_tests: int = 0
     skill_mentioned: bool = False
     error: str | None = None
+    herdr: herdr_metrics.HerdrMetrics | None = None
 
     @property
     def tokens(self) -> int | None:
@@ -345,6 +389,26 @@ def parse_trial(trial_dir: Path) -> TrialSummary:
         except OSError:
             pass
 
+    expect_deleg = None
+    for task_key, spec in TASKS.items():
+        if task_key == summary.task_name or summary.task_name.endswith(f"/{task_key}"):
+            if spec.get("herdr_env") == "off":
+                continue
+            expect_deleg = spec.get("expect_delegation")
+            break
+    # Override expectation if the trial directory sits under a variant folder (e.g. herdr-parallel-no-hc).
+    for part in trial_dir.parts:
+        if part in TASKS and TASKS[part].get("expect_delegation"):
+            expect_deleg = TASKS[part]["expect_delegation"]
+            break
+    hm = herdr_metrics.analyze_herdr_trial(
+        trial_dir,
+        expect_delegation=expect_deleg,
+        parent_tokens=summary.tokens,
+    )
+    if hm.present:
+        summary.herdr = hm
+
     return summary
 
 
@@ -506,7 +570,35 @@ def _forge_gate_summary(trials: list[TrialSummary], arm: str) -> str:
     return f"{passed}/{len(trials)}"
 
 
-def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None) -> str:
+def _herdr_arm_row(arm: str, trials: list[TrialSummary]) -> str:
+    ht = [t.herdr for t in trials if t.herdr is not None]
+    if not ht:
+        return f"| {arm} | 0 | - | - | - | - | - | - | - |"
+    pos_expected = [h for h in ht if h.expect_delegation in {"parallel", "any"}]
+    tp = sum(1 for h in pos_expected if h.delegated)
+    neg_expected = [h for h in ht if h.expect_delegation in {"none", "unavailable"}]
+    fp = sum(1 for h in neg_expected if h.delegated)
+    prec = f"{tp}/{tp + fp}" if (tp + fp) else "-"
+    rec = f"{tp}/{len(pos_expected)}" if pos_expected else "-"
+    overlaps = [h.parallel_overlap_sec for h in ht if h.delegated]
+    mean_ov = f"{sum(overlaps) / len(overlaps):.1f}s" if overlaps else "-"
+    ver = [h for h in ht if h.child_verified is not None]
+    ver_s = f"{sum(1 for h in ver if h.child_verified)}/{len(ver)}" if ver else "-"
+    cln = [h for h in ht if h.cleanup_ok is not None]
+    cln_s = f"{sum(1 for h in cln if h.cleanup_ok)}/{len(cln)}" if cln else "-"
+    fakes = sum(1 for h in ht if not h.no_fake_delegation)
+    toks = [h.total_tokens_all_agents for h in ht if h.total_tokens_all_agents is not None]
+    mean_tok = _fmt_int(sum(toks) / len(toks)) if toks else "-"
+    return f"| {arm} | {len(ht)} | {prec} | {rec} | {mean_ov} | {ver_s} | {cln_s} | {fakes} | {mean_tok} |"
+
+
+def render_summary(
+    raw_dir: Path,
+    forge_dir: Path,
+    task_label: str | None = None,
+    baseline_label: str = "raw",
+    treatment_label: str = "forge",
+) -> str:
     raw_paths = find_trial_dirs(raw_dir)
     forge_paths = find_trial_dirs(forge_dir)
     raw_trials = [parse_trial(d) for d in raw_paths]
@@ -515,6 +607,7 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
     forge_st = _arm_stats(forge_trials)
     all_trials = raw_trials + forge_trials
     has_cycles = any(t.cycles is not None for t in all_trials)
+    has_herdr = any(t.herdr is not None for t in all_trials)
     distinct_tasks = sorted({t.task_name for t in all_trials if t.task_name})
     header_task = task_label or (
         ", ".join(distinct_tasks) if distinct_tasks else "software-factory/csv-report-fix"
@@ -524,8 +617,8 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
         "# Software Factory A/B Eval Summary",
         "",
         f"- Task(s): `{header_task}`",
-        f"- Raw job dir: `{raw_dir}`",
-        f"- Forge job dir: `{forge_dir}`",
+        f"- {baseline_label} job dir: `{raw_dir}`",
+        f"- {treatment_label} job dir: `{forge_dir}`",
         f"- Generated: `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`",
         "",
         "## Arm Comparison",
@@ -544,7 +637,7 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
         )
         lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
 
-    for label, st, arm_trials in [("raw", raw_st, raw_trials), ("forge", forge_st, forge_trials)]:
+    for label, st, arm_trials in [(baseline_label, raw_st, raw_trials), (treatment_label, forge_st, forge_trials)]:
         pk = "-" if st["pass_hat_k"] is None else f"{st['pass_hat_k']:.1f}"
         mr = "-" if st["mean_reward"] is None else f"{st['mean_reward']:.3f}"
         ms = "-" if st["mean_sec"] is None else f"{st['mean_sec']:.2f}"
@@ -555,7 +648,7 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
         )
         mtools = "-" if st["mean_tools"] is None else f"{st['mean_tools']:.1f}"
         sread = f"{st['skill_read_hits']}/{st['traced_count']}" if st["traced_count"] else "-"
-        fgate = _forge_gate_summary(arm_trials, label)
+        fgate = _forge_gate_summary(arm_trials, "forge" if label == treatment_label else "raw")
         if has_cycles:
             mc = "-" if st["mean_cycles"] is None else _fmt_int(st["mean_cycles"])
             msp = "-" if st["mean_speedup"] is None else f"{st['mean_speedup']:.2f}x"
@@ -571,12 +664,45 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
         "", "## Model Cost", "",
         "| Arm | Known Model USD | Final Trials With Cost | Retries | Verified Successes | USD per Success |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
-        _cost_row("raw", raw_paths, raw_trials),
-        _cost_row("forge", forge_paths, forge_trials),
+        _cost_row(baseline_label, raw_paths, raw_trials),
+        _cost_row(treatment_label, forge_paths, forge_trials),
         "", "Verified successes have valid rewards of at least 1.0. "
         "Partial totals include recorded spend. The cost per verified success is then a lower bound.",
-        "", "## Per-Trial Details", "",
     ])
+
+    if has_herdr:
+        lines.extend([
+            "", "## Herdr Multi-Agent Metrics", "",
+            "| Arm | Herdr Trials | Trigger Precision | Trigger Recall | Mean Overlap | Verified | Cleanup | Fake Claims | Mean Total Tok (All) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            _herdr_arm_row(baseline_label, raw_trials),
+            _herdr_arm_row(treatment_label, forge_trials),
+            "",
+            "| Arm | Trial | Expect | Env Active | Delegated | Spawns (int/print/blk) | Overlap | Verified | Cleanup | Fake Claim | Child Sessions | Total Tok (All) | Appropriate |",
+            "| --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | --- |",
+        ])
+        for label, trials in [(baseline_label, raw_trials), (treatment_label, forge_trials)]:
+            for t in trials:
+                h = t.herdr
+                if h is None:
+                    continue
+                exp = h.expect_delegation or "-"
+                env_a = "yes" if h.herdr_env_active else "no"
+                del_s = "yes" if h.delegated else "no"
+                spw = f"{h.interactive_spawns}/{h.print_only_spawns}/{h.blocked_spawns}"
+                ov = f"{h.parallel_overlap_sec:.1f}s"
+                ver_s = "-" if h.child_verified is None else ("yes" if h.child_verified else "no")
+                cln_s = "-" if h.cleanup_ok is None else ("yes" if h.cleanup_ok else "no")
+                fake_s = "no" if h.no_fake_delegation else "YES"
+                tot_tok = _fmt_int(h.total_tokens_all_agents)
+                if not h.child_tokens_complete and h.total_tokens_all_agents is not None:
+                    tot_tok += "*"
+                app_s = "-" if h.delegation_appropriate is None else ("yes" if h.delegation_appropriate else "no")
+                lines.append(
+                    f"| {label} | `{t.trial_dir}` | {exp} | {env_a} | {del_s} | {spw} | {ov} | {ver_s} | {cln_s} | {fake_s} | {h.child_sessions_count} | {tot_tok} | {app_s} |"
+                )
+
+    lines.extend(["", "## Per-Trial Details", ""])
     if has_cycles:
         lines.append(
             "| Arm | Task | Trial | Reward | Cycles | Speedup | Tamper Free | Tests | Sec | In/Out/Cached Tok | Tools | forge/SKILL.md Read | Forge Gate | Failures / Error | Model USD | Replay |"
@@ -590,7 +716,7 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
         )
         lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: | --- |")
 
-    for label, trials in [("raw", raw_trials), ("forge", forge_trials)]:
+    for label, trials in [(baseline_label, raw_trials), (treatment_label, forge_trials)]:
         for t in trials:
             rw = "-" if t.reward is None else (f"{t.reward:.3f}" if has_cycles else f"{t.reward:.1f}")
             tests = f"{t.passed_tests}/{t.total_tests}" if t.total_tests else "-"
@@ -602,7 +728,7 @@ def render_summary(raw_dir: Path, forge_dir: Path, task_label: str | None = None
             )
             tools = "-" if t.tool_calls is None else str(t.tool_calls)
             sread = "-" if t.skill_read is None else ("yes" if t.skill_read else "no")
-            fgate = _forge_gate(t, label)
+            fgate = _forge_gate(t, "forge" if label == treatment_label else "raw")
             note = ", ".join(t.failed_tests) if t.failed_tests else (t.error or "none")
             cost = _fmt_cost(t.cost_usd)
             if t.cost_usd is not None and not t.cost_complete:
@@ -660,6 +786,55 @@ def run_controls(jobs_dir: Path, tasks: list[str]) -> int:
     return 0
 
 
+def _infer_quota_target(agent: str, model: str) -> tuple[str | None, str | None]:
+    agent_low = (agent or "").lower()
+    model_low = (model or "").lower()
+    if "antigravity" in agent_low or "agy" in agent_low:
+        pool = "claude-gpt" if ("claude" in model_low or "gpt" in model_low) else "gemini"
+        return "agy", pool
+    if "codex" in agent_low:
+        return "codex", None
+    if "claude" in agent_low:
+        return "claude", None
+    if "pi" in agent_low:
+        return "pi", None
+    return None, None
+
+
+def _check_quota_preflight(agent: str, model: str) -> int:
+    import shutil
+
+    quota_bin = shutil.which("agent-quota")
+    runner, pool = _infer_quota_target(agent, model)
+    if not quota_bin or not runner:
+        return 0
+    cmd = [quota_bin, "--require", runner, "--cache-sec", "60"]
+    if pool:
+        cmd.extend(["--pool", pool])
+    rc = subprocess.run(cmd, cwd=ROOT).returncode
+    if rc == 1:
+        print(
+            f"Aborted: {runner}/{pool or 'default'} quota is below threshold. Pass --skip-quota to override.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _harbor_supports_flag(flag: str) -> bool:
+    try:
+        proc = subprocess.run(
+            ["harbor", "run", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return flag in ((proc.stdout or "") + (proc.stderr or ""))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def run_ab(
     jobs_dir: Path,
     k: int,
@@ -669,48 +844,77 @@ def run_ab(
     out: Path = ROOT / "results" / "ab-summary.md",
     tasks: list[str] | None = None,
     record: bool = False,
+    skip_quota: bool = False,
+    herdr_env: str = "off",
+    arm_skills: list[Path] | None = None,
+    baseline_label: str = "raw",
+    treatment_label: str = "forge",
 ) -> int:
+    effective_agent = (
+        DEFAULT_HERDR_AGENT
+        if (herdr_env == "on" and agent == DEFAULT_AGENT)
+        else agent
+    )
+    if not skip_quota:
+        rc_quota = _check_quota_preflight(effective_agent, model)
+        if rc_quota != 0:
+            return rc_quota
     selected = tasks or ["csv-report-fix"]
     ts = time.strftime("%Y%m%d-%H%M%S")
     existing_pp = os.environ.get("PYTHONPATH", "")
-    env = {
+    base_env = {
         "AGY_FORCE_AUTH_JSON": "1",
         "PYTHONPATH": f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT),
     }
-    skills = resolve_skills() if only != "raw" else []
-    raw_root = jobs_dir / f"raw-{ts}"
-    forge_root = jobs_dir / f"forge-{ts}"
+    skills = resolve_skills(arm_skills) if only != "raw" else []
+    supports_skip_creds = _harbor_supports_flag("--skip-credential-checks")
+    raw_root = jobs_dir / f"{baseline_label}-{ts}"
+    forge_root = jobs_dir / f"{treatment_label}-{ts}"
 
     for task_key in selected:
+        spec = TASKS[task_key]
         src_args = _task_harbor_args(task_key)
         raw_dir = raw_root / task_key if len(selected) > 1 else raw_root
         forge_dir = forge_root / task_key if len(selected) > 1 else forge_root
+        task_env = dict(base_env)
+        task_env["HERDR_ENV"] = str(spec.get("herdr_env") or herdr_env)
 
-        for arm, job_dir in (("raw", raw_dir), ("forge", forge_dir)):
+        for arm, arm_label, job_dir in (
+            ("raw", baseline_label, raw_dir),
+            ("forge", treatment_label, forge_dir),
+        ):
             if only is not None and arm != only:
                 continue
             cmd = [
                 "harbor", "run",
                 *src_args,
-                "-a", agent,
+                "-a", effective_agent,
                 "-m", model,
                 "-k", str(k),
                 "-n", "1",
                 "--jobs-dir", str(job_dir),
                 "--job-name", "run",
             ]
+            if supports_skip_creds:
+                cmd.append("--skip-credential-checks")
             if record:
                 cmd.append("--record")
             if arm == "forge":
                 for skill in skills:
                     cmd.extend(["--skill", str(skill)])
-            rc = _run_harbor(cmd, extra_env=env)
+            rc = _run_harbor(cmd, extra_env=task_env)
             if rc != 0:
                 return rc
 
     if only is None:
         out.parent.mkdir(parents=True, exist_ok=True)
-        report = render_summary(raw_root, forge_root, task_label=", ".join(selected))
+        report = render_summary(
+            raw_root,
+            forge_root,
+            task_label=", ".join(selected),
+            baseline_label=baseline_label,
+            treatment_label=treatment_label,
+        )
         out.write_text(report, encoding="utf-8")
         print(report)
     return 0
@@ -728,6 +932,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--only", choices=["raw", "forge"], default=None)
     parser.add_argument("--record", action="store_true", help="Record workspace changes for A/B replay")
+    parser.add_argument("--skip-quota", action="store_true", help="Skip agent-quota pre-flight check before --ab")
+    parser.add_argument("--herdr-env", choices=["off", "on"], default="off", help="Wrap top-level agy in headless hc with audit shim")
+    parser.add_argument("--arm-skills", action="append", type=Path, dest="arm_skills", help="Override treatment arm skill dir (repeatable)")
+    parser.add_argument("--baseline-label", default="raw", help="Label for baseline arm (default: raw)")
+    parser.add_argument("--treatment-label", default="forge", help="Label for treatment arm (default: forge)")
     parser.add_argument("--k", type=int, default=3)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--agent", default=DEFAULT_AGENT)
@@ -752,10 +961,20 @@ def main(argv: list[str] | None = None) -> int:
             out=args.out,
             tasks=tasks,
             record=args.record,
+            skip_quota=args.skip_quota,
+            herdr_env=args.herdr_env,
+            arm_skills=args.arm_skills,
+            baseline_label=args.baseline_label,
+            treatment_label=args.treatment_label,
         )
     if args.summarize:
         raw_dir, forge_dir = Path(args.summarize[0]), Path(args.summarize[1])
-        report = render_summary(raw_dir, forge_dir)
+        report = render_summary(
+            raw_dir,
+            forge_dir,
+            baseline_label=args.baseline_label,
+            treatment_label=args.treatment_label,
+        )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(report, encoding="utf-8")
         print(report)
