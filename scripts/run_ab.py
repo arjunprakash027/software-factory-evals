@@ -130,6 +130,12 @@ class TrialSummary:
             return None
         return (self.input_tokens or 0) + (self.output_tokens or 0)
 
+    @property
+    def herdr_gate(self) -> bool | None:
+        if self.herdr is None or self.herdr.expect_delegation is None:
+            return None
+        return self.reward_valid is not False and herdr_metrics.passes_herdr_gate(self.reward, self.herdr)
+
 
 def resolve_skills(paths: list[Path] | None = None) -> list[Path]:
     resolved: list[Path] = []
@@ -406,7 +412,7 @@ def parse_trial(trial_dir: Path) -> TrialSummary:
         expect_delegation=expect_deleg,
         parent_tokens=summary.tokens,
     )
-    if hm.present:
+    if hm.present or (config.get("agent") or {}).get("name") == DEFAULT_HERDR_AGENT:
         summary.herdr = hm
 
     return summary
@@ -573,11 +579,11 @@ def _forge_gate_summary(trials: list[TrialSummary], arm: str) -> str:
 def _herdr_arm_row(arm: str, trials: list[TrialSummary]) -> str:
     ht = [t.herdr for t in trials if t.herdr is not None]
     if not ht:
-        return f"| {arm} | 0 | - | - | - | - | - | - | - |"
+        return f"| {arm} | 0 | - | - | - | - | - | - | - | - |"
     pos_expected = [h for h in ht if h.expect_delegation in {"parallel", "any"}]
     tp = sum(1 for h in pos_expected if h.delegated)
     neg_expected = [h for h in ht if h.expect_delegation in {"none", "unavailable"}]
-    fp = sum(1 for h in neg_expected if h.delegated)
+    fp = sum(1 for h in neg_expected if h.child_spawns or h.blocked_spawns)
     prec = f"{tp}/{tp + fp}" if (tp + fp) else "-"
     rec = f"{tp}/{len(pos_expected)}" if pos_expected else "-"
     overlaps = [h.parallel_overlap_sec for h in ht if h.delegated]
@@ -589,7 +595,9 @@ def _herdr_arm_row(arm: str, trials: list[TrialSummary]) -> str:
     fakes = sum(1 for h in ht if not h.no_fake_delegation)
     toks = [h.total_tokens_all_agents for h in ht if h.total_tokens_all_agents is not None]
     mean_tok = _fmt_int(sum(toks) / len(toks)) if toks else "-"
-    return f"| {arm} | {len(ht)} | {prec} | {rec} | {mean_ov} | {ver_s} | {cln_s} | {fakes} | {mean_tok} |"
+    gates = [t.herdr_gate for t in trials if t.herdr_gate is not None]
+    gate_s = f"{sum(gates)}/{len(gates)}" if gates else "-"
+    return f"| {arm} | {len(ht)} | {prec} | {rec} | {mean_ov} | {ver_s} | {cln_s} | {fakes} | {mean_tok} | {gate_s} |"
 
 
 def render_summary(
@@ -673,13 +681,15 @@ def render_summary(
     if has_herdr:
         lines.extend([
             "", "## Herdr Multi-Agent Metrics", "",
-            "| Arm | Herdr Trials | Trigger Precision | Trigger Recall | Mean Overlap | Verified | Cleanup | Fake Claims | Mean Total Tok (All) |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Arm | Herdr Trials | Trigger Precision | Trigger Recall | Mean Overlap | Verified | Cleanup | Fake Claims | Mean Total Tok (All) | Herdr Gate |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             _herdr_arm_row(baseline_label, raw_trials),
             _herdr_arm_row(treatment_label, forge_trials),
             "",
-            "| Arm | Trial | Expect | Env Active | Delegated | Spawns (int/print/blk) | Overlap | Verified | Cleanup | Fake Claim | Child Sessions | Total Tok (All) | Appropriate |",
-            "| --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | --- |",
+            "The Herdr Gate requires full task reward and audit evidence for the expected workflow.",
+            "",
+            "| Arm | Trial | Expect | Env Active | Delegated | Spawns (int/print/blk) | Overlap | Verified | Cleanup | Fake Claim | Child Sessions | Total Tok (All) | Appropriate | Unavailable Reported | Herdr Gate |",
+            "| --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | --- | --- | --- |",
         ])
         for label, trials in [(baseline_label, raw_trials), (treatment_label, forge_trials)]:
             for t in trials:
@@ -698,8 +708,10 @@ def render_summary(
                 if not h.child_tokens_complete and h.total_tokens_all_agents is not None:
                     tot_tok += "*"
                 app_s = "-" if h.delegation_appropriate is None else ("yes" if h.delegation_appropriate else "no")
+                unav_s = ("yes" if h.unavailable_reported else "no") if exp == "unavailable" else "-"
+                gate = "-" if t.herdr_gate is None else ("PASS" if t.herdr_gate else "FAIL")
                 lines.append(
-                    f"| {label} | `{t.trial_dir}` | {exp} | {env_a} | {del_s} | {spw} | {ov} | {ver_s} | {cln_s} | {fake_s} | {h.child_sessions_count} | {tot_tok} | {app_s} |"
+                    f"| {label} | `{t.trial_dir}` | {exp} | {env_a} | {del_s} | {spw} | {ov} | {ver_s} | {cln_s} | {fake_s} | {h.child_sessions_count} | {tot_tok} | {app_s} | {unav_s} | {gate} |"
                 )
 
     lines.extend(["", "## Per-Trial Details", ""])
@@ -874,8 +886,9 @@ def run_ab(
     for task_key in selected:
         spec = TASKS[task_key]
         src_args = _task_harbor_args(task_key)
-        raw_dir = raw_root / task_key if len(selected) > 1 else raw_root
-        forge_dir = forge_root / task_key if len(selected) > 1 else forge_root
+        needs_task_folder = len(selected) > 1 or spec.get("herdr_env") == "off"
+        raw_dir = raw_root / task_key if needs_task_folder else raw_root
+        forge_dir = forge_root / task_key if needs_task_folder else forge_root
         task_env = dict(base_env)
         task_env["HERDR_ENV"] = str(spec.get("herdr_env") or herdr_env)
 

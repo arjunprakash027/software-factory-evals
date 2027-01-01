@@ -25,6 +25,7 @@ DEFAULT_MAX_SPAWNS = 12
 DEFAULT_MAX_CONCURRENT = 6
 CAP_EXIT_CODE = 12
 HEAD_LIMIT = 4000
+AGY_PERMISSION_FLAG = "--dangerously-skip-permissions"
 
 _VALUE_FLAGS = frozenset(
     {
@@ -85,6 +86,25 @@ def _has_flag(argv: list[str], *flags: str) -> bool:
         if arg in flags:
             return True
     return False
+
+
+def _with_benchmark_agy_permissions(argv: list[str]) -> list[str]:
+    if not argv or argv[0] != "run" or os.environ.get("HC_SHIM_AGY_AUTO_APPROVE") != "1":
+        return argv
+    args = iter(enumerate(argv[1:], start=1))
+    for index, arg in args:
+        if arg == "--":
+            index += 1
+            break
+        if arg in _VALUE_FLAGS:
+            next(args, None)
+        elif not arg.startswith("-"):
+            break
+    else:
+        return argv
+    if index >= len(argv) or Path(argv[index]).name != "agy" or AGY_PERMISSION_FLAG in argv[index + 1:]:
+        return argv
+    return [*argv[:index + 1], AGY_PERMISSION_FLAG, *argv[index + 1:]]
 
 
 def _is_bypassed(argv: list[str]) -> bool:
@@ -261,6 +281,23 @@ def _parse_parent_override(argv: list[str]) -> str | None:
     return os.environ.get("HC_TERMINAL_ID") or None
 
 
+def _terminal_observation(subcommand: str, stdout: str) -> dict[str, Any]:
+    """Keep terminal status and timestamps even if a long launch prompt fills stdout_head."""
+    if subcommand not in {"get", "wait"}:
+        return {}
+    try:
+        result = json.loads(stdout)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(result, dict):
+        return {}
+    fields = ("address", "id", "terminal", "status_ms", "finished_ms", "turn", "reason", "exit_code")
+    observation = {field: result[field] for field in fields if field in result}
+    status = result.get("status")
+    observation["status"] = status.get("state") if isinstance(status, dict) else status
+    return observation
+
+
 def _emit_block(message: str, json_output: bool) -> None:
     if json_output:
         sys.stdout.write(json.dumps({"error": "shim_cap_exceeded", "message": message}) + "\n")
@@ -319,6 +356,8 @@ def main(argv: list[str] | None = None) -> int:
         child_env = os.environ.copy()
         # Never propagate bypass into hc-real, hc server, or spawned child terminals.
         child_env.pop("HC_SHIM_BYPASS", None)
+        if not bypassed and not is_help:
+            args = _with_benchmark_agy_permissions(args)
         proc = subprocess.run(
             [real_bin, *args],
             capture_output=True,
@@ -375,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
                 "child_terminal": child_id,
                 "cwd": os.getcwd(),
                 "exit_code": proc.returncode,
+                "terminal_observation": _terminal_observation(subcommand, proc.stdout),
                 "stdout_head": proc.stdout[:HEAD_LIMIT],
                 "stderr_head": proc.stderr[:HEAD_LIMIT],
                 "blocked_reason": None,

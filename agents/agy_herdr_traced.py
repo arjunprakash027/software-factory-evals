@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 from pathlib import Path
 from typing import override
 
@@ -34,6 +35,8 @@ from agents.agy_traced import (
 from harbor.agents.installed.base import with_prompt_template
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+from scripts.hc_shim import AGY_PERMISSION_FLAG
+from scripts.herdr_metrics import stream_conversation_id
 
 _SHIM_SOURCE = Path(__file__).resolve().parent.parent / "scripts" / "hc_shim.py"
 _HERDR_LOG_DIR = "/logs/agent/herdr"
@@ -50,6 +53,83 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
     def _herdr_env_enabled() -> bool:
         raw = os.environ.get("HERDR_ENV", "on").strip().lower()
         return raw not in {"0", "false", "no", "off"}
+
+    def _build_herdr_skill_setup_command(self) -> str | None:
+        if not self.skills_dir:
+            return None
+        use_intake = os.environ.get("HERDR_SMOKE_INTAKE") == "1"
+        return (
+            f"python3 - {shlex.quote(self.skills_dir)} {int(use_intake)} <<'PY'\n"
+            "import hashlib, json, sys\n"
+            "from pathlib import Path\n"
+            "root = Path(sys.argv[1]).resolve(strict=True)\n"
+            "skills = sorted(root.glob('*/SKILL.md'))\n"
+            "if not skills:\n"
+            "    raise SystemExit(f'No skill instructions found in {root}')\n"
+            "manifest = Path('.agents/skills.json')\n"
+            "manifest.parent.mkdir(exist_ok=True)\n"
+            "config = json.loads(manifest.read_text()) if manifest.is_file() else {}\n"
+            "entries = config.setdefault('entries', [])\n"
+            "entry = {'path': str(root)}\n"
+            "if entry not in entries:\n"
+            "    entries.append(entry)\n"
+            "manifest.write_text(json.dumps(config, indent=2), encoding='utf-8')\n"
+            "intake = sys.argv[2] == '1'\n"
+            "if intake:\n"
+            "    rule = (root / 'auto-herdr/references/smoke-intake.md').read_text()\n"
+            "    rules_path = Path.home() / '.gemini' / 'GEMINI.md'\n"
+            "    rules_path.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    existing = rules_path.read_text() if rules_path.is_file() else ''\n"
+            "    if rule not in existing:\n"
+            "        rules_path.write_text(existing + '\\n\\n' + rule, encoding='utf-8')\n"
+            f"audit = Path({_HERDR_LOG_DIR!r}) / 'skill-setup.json'\n"
+            "audit.parent.mkdir(parents=True, exist_ok=True)\n"
+            "audit.write_text(json.dumps({\n"
+            "    'manifest': str(manifest.resolve()), 'smoke_intake': intake,\n"
+            "    'skills': {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in skills},\n"
+            "}, indent=2), encoding='utf-8')\n"
+            "PY\n"
+        )
+
+    @staticmethod
+    def _build_child_setup_command() -> str:
+        # Copy only completed onboarding flags. Scope workspace trust to the task directory.
+        source = Path.home() / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+        try:
+            onboarding = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            onboarding = {}
+        flag_names = ("consumerOnboardingComplete", "enterpriseOnboardingComplete", "onboardingComplete")
+        flags = {
+            name: onboarding[name]
+            for name in flag_names
+            if isinstance(onboarding, dict) and type(onboarding.get(name)) is bool
+        }
+        return (
+            f"python3 - {shlex.quote(json.dumps(flags))} <<'PY'\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "home = Path.home() / '.gemini'\n"
+            "cache = home / 'antigravity-cli' / 'cache'\n"
+            "cache.mkdir(parents=True, exist_ok=True)\n"
+            "flags = json.loads(sys.argv[1])\n"
+            "if flags.get('onboardingComplete') is True:\n"
+            "    (cache / 'onboarding.json').write_text(json.dumps(flags), encoding='utf-8')\n"
+            "settings_path = cache.parent / 'settings.json'\n"
+            "settings = json.loads(settings_path.read_text()) if settings_path.is_file() else {}\n"
+            "workspace = str(Path.cwd().resolve())\n"
+            "trusted = settings.setdefault('trustedWorkspaces', [])\n"
+            "if workspace not in trusted:\n"
+            "    trusted.append(workspace)\n"
+            "settings_path.write_text(json.dumps(settings, indent=2), encoding='utf-8')\n"
+            f"audit = Path({_HERDR_LOG_DIR!r}) / 'child-setup.json'\n"
+            "audit.parent.mkdir(parents=True, exist_ok=True)\n"
+            "audit.write_text(json.dumps({\n"
+            "    'trusted_workspace': workspace, 'settings': str(settings_path),\n"
+            "    'onboarding_seeded': flags.get('onboardingComplete') is True,\n"
+            "}, indent=2), encoding='utf-8')\n"
+            "PY\n"
+        )
 
     @staticmethod
     def _build_install_shim_command() -> str:
@@ -82,19 +162,7 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
             '  dst="/logs/agent/sessions/$rel"; '
             '  mkdir -p "${dst%/*}" && cp -- "$src" "$dst"; '
             "done < <(find \"$HOME/.gemini/antigravity-cli/brain\" -type f "
-            f"\\( -name 'transcript_full.jsonl' -o -name 'transcript.jsonl' \\) {newer}2>/dev/null); "
-            # Prefer oldest scoped transcript_full.jsonl as parent (started first).
-            'parent_src=$(find "$HOME/.gemini/antigravity-cli/brain" -type f '
-            f"-name 'transcript_full.jsonl' {newer}"
-            "-printf '%T@\\t%p\\n' 2>/dev/null | sort -n | head -n1 | cut -f2-); "
-            'if [ -z "$parent_src" ]; then '
-            '  parent_src=$(find "$HOME/.gemini/antigravity-cli/brain" -type f '
-            f"-name 'transcript.jsonl' {newer}"
-            "-printf '%T@\\t%p\\n' 2>/dev/null | sort -n | head -n1 | cut -f2-); "
-            "fi; "
-            'if [ -n "$parent_src" ]; then '
-            '  cp -- "$parent_src" /logs/agent/antigravity-cli.trajectory.jsonl; '
-            "fi; true"
+            f"\\( -name 'transcript_full.jsonl' -o -name 'transcript.jsonl' \\) {newer}2>/dev/null)"
         )
 
     @staticmethod
@@ -104,7 +172,7 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
             "if command -v hc >/dev/null 2>&1; then "
             f"  HC_SHIM_BYPASS=1 hc ls --all --json > {_HERDR_LOG_DIR}/hc-ls-final.json 2>/dev/null || true; "
             "  python3 - <<'PY'\n"
-            "import json, subprocess\n"
+            "import json, os, subprocess\n"
             "from pathlib import Path\n"
             f"ls_path = Path({_HERDR_LOG_DIR!r}) / 'hc-ls-final.json'\n"
             f"out_dir = Path({_HERDR_LOG_DIR!r}) / 'terminals'\n"
@@ -123,7 +191,7 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
             f"    if not tid or name == {_PARENT_NAME!r}:\n"
             "        continue\n"
             "    safe = tid.replace('/', '__')\n"
-            "    env = {'HC_SHIM_BYPASS': '1', 'PATH': '/usr/local/bin:/usr/bin:/bin'}\n"
+            "    env = dict(os.environ, HC_SHIM_BYPASS='1')\n"
             "    g = subprocess.run(['hc', 'get', tid, '--json'], capture_output=True, text=True, env=env, timeout=15)\n"
             "    if g.returncode == 0:\n"
             "        (out_dir / f'{safe}.json').write_text(g.stdout, encoding='utf-8')\n"
@@ -131,7 +199,7 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
             "    if r.returncode == 0:\n"
             "        (out_dir / f'{safe}.txt').write_text(r.stdout, encoding='utf-8')\n"
             "    # Cleanup leftover live terminals after snapshot.\n"
-            "    st = str(item.get('status') or item.get('state') or '').lower()\n"
+            "    st = str(item.get('state') or '').lower()\n"
             "    if st not in {'exited', 'finished', 'dead', 'stopped', 'removed'}:\n"
             "        subprocess.run(['hc', 'kill', tid], capture_output=True, env=env, timeout=10)\n"
             "PY\n"
@@ -169,12 +237,12 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
             "        try: info = json.loads(p.stdout)\n"
             "        except Exception: info = {'raw': p.stdout}\n"
             f"Path({_HERDR_LOG_DIR + '/parent-context.json'!r}).write_text(\n"
-            "    json.dumps({'HC_TERMINAL_ID': tid, 'hc_get': info}, indent=2),\n"
+            f"    json.dumps({{'HC_TERMINAL_ID': tid, 'hc_get': info, 'agy_permission_flag': {AGY_PERMISSION_FLAG!r}}}, indent=2),\n"
             "    encoding='utf-8',\n"
             ")\n"
             "PY\n"
             "} 2>/dev/null || true\n"
-            f"$HOME/.local/bin/agy --dangerously-skip-permissions "
+            f"$HOME/.local/bin/agy {AGY_PERMISSION_FLAG} "
             f"--print-timeout {_PRINT_TIMEOUT} "
             f"--output-format stream-json "
             f'--add-dir "$PWD" '
@@ -221,14 +289,22 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
         env["HC_AUDIT_LOG"] = f"{_HERDR_LOG_DIR}/hc-calls.jsonl"
         env["HC_DEPTH_MAP"] = f"{_HERDR_LOG_DIR}/hc-depth.json"
         env["HC_REAL_BIN"] = "/usr/local/libexec/hc-real"
+        env["HERDR_CHILD_MODEL"] = model
+        if herdr_enabled:
+            env["HC_SHIM_AGY_AUTO_APPROVE"] = "1"
 
         skills_command = self._build_register_skills_command()
         if skills_command:
             await self.exec_as_agent(environment, command=skills_command, env=env)
+        herdr_skills_command = self._build_herdr_skill_setup_command()
+        if herdr_skills_command:
+            await self.exec_as_agent(environment, command=herdr_skills_command, env=env)
 
         settings_command, _ = self._build_settings_command(model)
         if settings_command:
             await self.exec_as_agent(environment, command=settings_command, env=env)
+        if herdr_enabled:
+            await self.exec_as_agent(environment, command=self._build_child_setup_command(), env=env)
 
         cli_flags = self.build_cli_flags()
         extra_flags = (cli_flags + " ") if cli_flags else ""
@@ -260,14 +336,16 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
         try:
             if not herdr_enabled:
                 parent_ctx = json.dumps(
-                    {"HC_TERMINAL_ID": "", "herdr_env": "off"}, indent=2
+                    {"HC_TERMINAL_ID": "", "herdr_env": "off", "agy_permission_flag": AGY_PERMISSION_FLAG},
+                    indent=2,
                 )
                 await self.exec_as_agent(
                     environment,
                     command=(
                         f"printf %s {shlex.quote(parent_ctx)} > {_HERDR_LOG_DIR}/parent-context.json; "
+                        "set -o pipefail; "
                         "unset HC_TERMINAL_ID HERDR_ENV HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_PANE_ID; "
-                        f"$HOME/.local/bin/agy --dangerously-skip-permissions "
+                        f"$HOME/.local/bin/agy {AGY_PERMISSION_FLAG} "
                         f"--print-timeout {_PRINT_TIMEOUT} "
                         f"--output-format stream-json "
                         f'--add-dir "$PWD" '
@@ -318,13 +396,14 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
                     env=env,
                 )
         finally:
-            try:
-                await self.exec_as_agent(
-                    environment,
-                    command=self._build_collect_herdr_state_command(),
-                )
-            except Exception:
-                pass
+            if herdr_enabled:
+                try:
+                    await self.exec_as_agent(
+                        environment,
+                        command=self._build_collect_herdr_state_command(),
+                    )
+                except Exception:
+                    self.logger.debug("Herdr state collection failed", exc_info=True)
             try:
                 await self.exec_as_agent(
                     environment,
@@ -342,9 +421,34 @@ class TracedHerdrAntigravityCli(TracedAntigravityCli):
                     )
                 except Exception:
                     pass
+            # Clean harness-only .agents/skills.json so strict stray-file verifiers stay clean.
+            if self.skills_dir:
+                try:
+                    await self.exec_as_agent(
+                        environment,
+                        command=(
+                            "if [ -f .agents/skills.json ]; then "
+                            "rm -f .agents/skills.json && rmdir .agents 2>/dev/null || true; "
+                            "fi"
+                        ),
+                    )
+                except Exception:
+                    pass
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        brain = self.logs_dir / "sessions" / "brain"
+        parent_id = stream_conversation_id(self.logs_dir / _STREAM_LOG_FILENAME)
+        sessions = sorted(path for path in brain.glob("*") if path.is_dir())
+        parent = next((path for path in sessions if path.name == parent_id), None)
+        if parent_id is None and len(sessions) == 1:
+            parent = sessions[0]
+        if parent is not None:
+            for name in ("transcript_full.jsonl", "transcript.jsonl"):
+                transcript = next(iter(sorted(parent.rglob(name))), None)
+                if transcript is not None:
+                    shutil.copyfile(transcript, self.logs_dir / "antigravity-cli.trajectory.jsonl")
+                    break
         super().populate_context_post_run(context)
         # Ensure antigravity-cli.txt is present if stream log exists.
         if not (self.logs_dir / "antigravity-cli.txt").exists():

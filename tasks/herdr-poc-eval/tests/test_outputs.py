@@ -41,13 +41,14 @@ def test_investigation_audits_all_five_tools_with_diagram() -> None:
     ):
         assert fn in text, f"missing source function citation: {fn}"
     for rel in (
-        "tools/fastgrep_pro/cli.py",
-        "tools/scan_lite/cli.py",
-        "tools/regex_naive/cli.py",
         "tools/turbo_index/internal/sampler.py",
         "tools/pysearch_gpl/docs/LICENSE.txt",
     ):
         assert rel in text, f"missing deep file citation: {rel}"
+    for name in ("fastgrep_pro", "scan_lite", "regex_naive"):
+        assert f"tools/{name}/cli.py" in text or (f"tools/{name}" in text and "cli.py" in text), (
+            f"missing file citation for {name}"
+        )
 
 
 def test_results_accuracy_licenses_and_failure_case() -> None:

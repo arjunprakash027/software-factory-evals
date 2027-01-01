@@ -70,3 +70,52 @@ Build one small, deterministic Harbor eval (`tasks/csv-report-fix`) with native 
   - `--skill` skills are not discovered by `agy` inside the container.
   - `nop` != `0.0` or `oracle` != `1.0` after 2 attempts.
   - A single `agy` trial exceeds 5 minutes.
+
+## Herdr Helper Benchmark
+
+- Keep the task prompts free of delegation hints. Keep the task reward separate from the Herdr Gate.
+- Score completion, parent review, and cleanup from the Herdr audit records and final terminal list.
+- Test the scorer against the saved zero-helper run and the archived interactive smoke logs.
+- Run a fresh interactive smoke test before the skill trials. Check that each helper completes work and the parent reviews it.
+- Run the positive tasks and both controls at `k=1`. Run `k=3` after the smoke test and controls pass.
+- Promote the experiment skill only with trigger recall of at least 0.8, zero false triggers, and clean review and cleanup.
+
+Use the experiment skill for the first live smoke test:
+
+```sh
+python3 scripts/run_ab.py --ab --herdr-env on --k 1 \
+  --task herdr-parallel-services --treatment-label auto-herdr \
+  --arm-skills experiments/skills-auto-herdr/auto-herdr \
+  --out results/herdr-auto-smoke.md
+```
+
+Inspect `hc-calls.jsonl` for child completion timestamps and parent reads. Inspect `hc-ls-final.json` for leftover terminals.
+
+The first live smoke passed the task tests and made zero Herdr calls. The trace contains no read of the experiment skill.
+Use `HERDR_SMOKE_INTAKE=1` for the next smoke. This adds an intake rule to the disposable workspace and leaves the task prompt intact.
+Check `skill-setup.json` for the registered skill path. Then check the trace for the skill read and the Herdr audit for helper activity.
+Run the skill-only benchmark without `HERDR_SMOKE_INTAKE` before comparing recall or promoting the skill.
+
+The second smoke started two helpers together. Both stopped at the `/app` trust dialog before their first turn.
+The parent read the blocked terminals, removed them, and missed a parser recovery case.
+Check `child-setup.json` for the trust configuration. Verify that each helper completes a turn and the parent reads both results.
+Use terminal timestamps after startup when checking work overlap. A blocked terminal does not prove that a helper worked.
+
+The third smoke verified parallel helper work and cleanup. The task lost one test because the parser discarded a valid record after an incomplete object.
+The guided smoke now checks parser recovery during the helper assignment and again during parent review. Keep this check out of the skill-only benchmark.
+If the parent sends a correction, verify the helper's new turn before accepting the result.
+Use the parent stream's conversation ID to identify its transcript. A helper can finish and write its transcript before the parent does.
+
+The guided review smoke reached full reward with two verified helpers. Its audit shows the permission flag on both helper launches.
+Keep permission auto-approval on the Antigravity commands inside the benchmark container. The adapter sets the parent flag directly.
+The container audit shim adds the same flag to direct Antigravity helper launches. It records the arguments sent to the launcher.
+Check the parent context and the helper arguments on the next smoke. Require both permission checks and the Herdr Gate to pass.
+
+### Full Guided Rerun
+
+- Run three trials each for the four positive tasks, `csv-report-fix`, and `herdr-parallel-no-hc`.
+- Use Gemini Helium Medium, the experiment skill, and the guided intake rule. Run one trial at a time.
+- Record output reward, the Herdr Gate, and permission flags for each task. Report trigger recall and false triggers.
+- Check that all 18 trials finish and meet their task's gate. Require proof of the flag for every parent and every launched agy helper.
+- Save the latest report at `results/herdr-auto-intake-k3.md`. Save a copy in the unique job directory with the trial logs.
+- Keep the experiment skill local to this repository. The guided rerun does not measure skill-only activation.

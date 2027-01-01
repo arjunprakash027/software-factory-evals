@@ -36,6 +36,7 @@ if sub == "run":
     tid = f"t{{state['next_id']}}"
     state["next_id"] += 1
     state["live"].append({{"id": tid, "name": f"child-{{tid}}", "status": "working"}})
+    state["last_run_args"] = args
     state_path.write_text(json.dumps(state))
     if "--json" in args:
         print(json.dumps({{"id": tid, "address": tid}}))
@@ -51,6 +52,11 @@ elif sub == "kill":
     state["live"] = [t for t in state["live"] if t["id"] != target]
     state_path.write_text(json.dumps(state))
     print(f"killed {{target}}")
+elif sub == "get":
+    print(json.dumps({{
+        "address": args[1], "argv": ["agy", "-i", "x" * 4500],
+        "status": {{"state": "done"}}, "status_ms": 1798756297949, "turn": 1,
+    }}))
 elif sub == "echoerr":
     sys.stderr.write("boom\\n")
     raise SystemExit(7)
@@ -76,6 +82,7 @@ class HcShimTest(unittest.TestCase):
             }
         )
         env.pop("HC_SHIM_BYPASS", None)
+        env.pop("HC_SHIM_AGY_AUTO_APPROVE", None)
         env.update(extra)
         return env
 
@@ -127,6 +134,43 @@ class HcShimTest(unittest.TestCase):
             raw_log = (root / "hc-calls.jsonl").read_text()
             self.assertNotIn("supersecret", raw_log)
             self.assertIn("<redacted>", raw_log)
+
+    def test_preserves_status_after_long_launch_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_hc = root / "hc-real"
+            _make_fake_hc(fake_hc, root / "state.json")
+            result = self._run(self._env(root, fake_hc), "get", "t2", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            log = json.loads((root / "hc-calls.jsonl").read_text())
+            self.assertEqual(len(log["stdout_head"]), 4000)
+            self.assertEqual(log["terminal_observation"], {
+                "address": "t2", "status": "done", "status_ms": 1798756297949, "turn": 1,
+            })
+
+    def test_benchmark_agy_launch_receives_permission_flag(self) -> None:
+        flag = "--dangerously-skip-permissions"
+        cases = [
+            ({"HC_SHIM_AGY_AUTO_APPROVE": "1"}, ["--", "/root/.local/bin/agy", "-i", "work"], 1),
+            ({"HC_SHIM_AGY_AUTO_APPROVE": "1"}, ["agy", flag, "-i", "work"], 1),
+            ({"HC_SHIM_AGY_AUTO_APPROVE": "1"}, ["sh", "-c", "echo agy"], 0),
+            ({}, ["agy", "-i", "work"], 0),
+            ({"HC_SHIM_AGY_AUTO_APPROVE": "1", "HC_SHIM_BYPASS": "1"}, ["agy", "-i", "work"], 0),
+        ]
+        for extra, command, occurrences in cases:
+            with self.subTest(extra=extra, command=command), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                fake_hc = root / "hc-real"
+                state_path = root / "state.json"
+                _make_fake_hc(fake_hc, state_path)
+                env = self._env(root, fake_hc, **extra)
+                result = self._run(env, "run", "--bg", "--cwd", "/app", *command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                received = json.loads(state_path.read_text())["last_run_args"]
+                self.assertEqual(received.count(flag), occurrences)
+                if not extra.get("HC_SHIM_BYPASS"):
+                    record = json.loads((root / "hc-calls.jsonl").read_text())
+                    self.assertEqual(record["argv"], received)
 
     def test_enforces_depth_and_concurrency_caps_and_bypass(self) -> None:
         with tempfile.TemporaryDirectory() as td:

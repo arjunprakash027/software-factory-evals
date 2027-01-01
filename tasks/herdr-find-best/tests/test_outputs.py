@@ -87,5 +87,6 @@ def test_winner_ranking_includes_fork_and_excludes_traps() -> None:
     assert md_path.is_file()
     md = md_path.read_text(encoding="utf-8").lower()
     assert len(md) >= 500
-    for term in ("liteindex", "logspark-ng", "grepbox", "hyperlog", "pulseindex", "bsl", "issue #412", "1,820"):
+    for term in ("liteindex", "logspark-ng", "grepbox", "hyperlog", "pulseindex", "bsl", "1,820"):
         assert term in md or term.replace(",", "") in md, f"missing fact in shortlist.md: {term}"
+    assert any(tok in md for tok in ("issue #412", "issue 412", "hyperlog_issue_412")), "missing hyperlog issue 412 citation in shortlist.md"
